@@ -37,6 +37,7 @@
     let d;
     try { d = await BR.api('checks'); } catch (e) { say.textContent = e.message; return; }
     say.textContent = d.recent.length ? '' : d.ready ? 'No activities to check yet.' : 'Your past activities are being checked, which takes about a minute the first time. Open this again then.';
+    if (d.kept) say.textContent = `${BR.asOf('pace', d.at)}. ${say.textContent}`;
     body.replaceChildren();
     if (!d.recent.length) return;
     const head = BR.el('tr', {}, ...['Activity', 'Moving (predicted)', 'Total (predicted)', 'Moving time, faster or slower'].map(textContent => BR.el('th', { textContent, scope: 'col' })));

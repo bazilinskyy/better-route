@@ -113,7 +113,7 @@
     let job;
     try { job = await BR.api(`suggestions/${id}`); } catch (e) {
       if (search !== id) return;
-      if (e.status === 404 || ++tries > 20) {
+      if (e.status === 404 || (!e.offline && ++tries > 20)) {  // without a connection: waited for
         try { localStorage.removeItem(KEY); } catch (_) { /* storage is off */ }
         say.textContent = e.status === 404 ? '' : e.message;
         over();

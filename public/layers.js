@@ -97,9 +97,11 @@
         if (BR.route !== r || choice.value !== how) return;
       }
       const n = news.get(r);
+      if (n.kept) news.delete(r);  // asked for again next time
       paint(0, r.pts.length - 1, 'known');
       n.stretches.forEach(s => paint(s.from, s.to, 'fresh'));
       key([['fresh', `new to you, ${Math.round(n.share * 100)}%`], ['known', 'been there']]);
+      if (n.kept) legend.append(BR.asOf('new roads', n.at));
       return;
     }
     key(LEGEND[how]);
@@ -138,7 +140,7 @@
           p.hours ? BR.el('span', { textContent: `Open: ${p.hours}` }) : null), { autoPanPaddingTopLeft: [10, 115] })
         .addTo(places);
     }
-    along.textContent = [listed(found.places) || 'No water, food or huts found along the route', found.partial && '(incomplete: the map server did not answer for all of it)'].filter(Boolean).join(' ');
+    along.textContent = [found.kept && `${BR.asOf('places', found.at)}.`, listed(found.places) || 'No water, food or huts found along the route', found.partial && '(incomplete: the map server did not answer for all of it)'].filter(Boolean).join(' ');
   }
 
   // a moment after the last change, so that a route being drawn is not asked about at every point
@@ -155,10 +157,10 @@
         // a busy map server answers in parts: ask again a few times, it goes on from what it has
         for (let turn = 0; turn < 5; turn++) {
           const found = await BR.routeCall('pois');
-          if (!found.partial) had.set(r, found);
+          if (!found.partial && !found.kept) had.set(r, found);
           if (BR.route !== r || !map.hasLayer(places)) return;
           show(found);
-          if (!found.partial) return;
+          if (!found.partial || found.kept) return;
           await new Promise(done => setTimeout(done, 20000));
           if (BR.route !== r || !map.hasLayer(places)) return;
         }

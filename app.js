@@ -20,6 +20,7 @@ const { PROFILES, distances, climbing } = require('./route');
 const auths = require('./auth');
 const starts = require('./starts');
 const gpx = require('./gpx');
+const week = require('./week');
 const fit = require('./fit');
 const { climbsOn } = require('./suggest');
 
@@ -28,6 +29,7 @@ const MAX_PTS = 50000;
 const CLOSURES_MS = 50e3;  // the page waits this long for closed roads; what comes later serves the next time it asks
 const BEST_DAYS = 7;
 const POIS_WAIT_MS = 50000;
+const WEEK_FORECAST_MS = 30e3, WEEK_CLOSED_MS = 25e3;  // the Week tab: both at once, and the request stays short
 const MAX_POINTS = 40;  // course points in an export
 const FOOD_POINTS = 8;  // of them places to eat, at most
 
@@ -37,7 +39,10 @@ const fail = (status, message) => Object.assign(new Error(message), { status });
 const LEAFLET = 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/';
 const CSP = ["default-src 'none'", `script-src 'self' ${LEAFLET}`, `style-src 'self' ${LEAFLET}`, "connect-src 'self'",
   `img-src 'self' data: ${LEAFLET} https://tile.openstreetmap.org https://*.tile.opentopomap.org https://tile.waymarkedtrails.org https://gps.tile.openstreetmap.org`,
-  "form-action 'self'", "base-uri 'none'", "frame-ancestors 'none'"].join('; ');
+  "worker-src 'self'", "manifest-src 'self'", "form-action 'self'", "base-uri 'none'", "frame-ancestors 'none'"].join('; ');
+// The worker (public/sw.js) has its own rules: it fetches Leaflet and the two maps' tiles itself, to keep them
+const SW_CSP = ["default-src 'none'", `connect-src 'self' ${LEAFLET} https://tile.openstreetmap.org https://*.tile.opentopomap.org`].join('; ');
+const ICONS = ['icon.svg', 'icon-180.png', 'icon-512.png'];  // open to all: a phone fetches them without the login
 
 // a name as a file name any system takes, in plain letters
 const fileName = name => String(name || '').normalize('NFKD').replace(/[̀-ͯ]/g, '').replace(/[^A-Za-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'route';
@@ -74,7 +79,9 @@ function create({ cairn, route, style, wx, fresh, suggest, pois = { near: async 
     next();
   });
 
-  app.use(auth.middleware);  // before everything below: nothing is served without a login
+  for (const icon of ICONS) app.get(`/routes/${icon}`, (_req, res) => res.sendFile(path.join(__dirname, 'public', icon)));
+
+  app.use(auth.middleware);  // before everything below: nothing but the icons above is served without a login
 
   // --- routes by their key ---
 
@@ -176,6 +183,27 @@ function create({ cairn, route, style, wx, fresh, suggest, pois = { near: async 
     res.json({ key: r.key, offset, days: await when.perDay(r, starts.days(from, until), offset) });
   }));
 
+  // the Week tab: a route's best start and its closed stretches on each day asked for; what cannot be read in time is
+  // said to be not known, and is there the next time (week.js)
+  api.post('/week/route', wrap(async (req, res) => {
+    const r = routeOf(req.body), { from, days: n } = req.body;
+    if (!starts.isDay(from)) throw fail(400, 'from must be a day (YYYY-MM-DD)');
+    if (!Number.isInteger(n) || n < 1 || n > week.MAX_DAYS) throw fail(400, `days must be 1 to ${week.MAX_DAYS}`);
+    const list = starts.days(from, new Date(Date.parse(`${from}T00:00:00Z`) + (n - 1) * 864e5).toISOString().slice(0, 10));
+    let timer;
+    const forecast = Promise.race([
+      (async () => when.perDay(r, list, await when.offsetOf(r)))().catch(e => { log(`[week] ${e.message}`); return null; }),
+      new Promise(done => { timer = setTimeout(done, WEEK_FORECAST_MS, null); })]);
+    const shut = closed ? Promise.resolve().then(() => closed.along(r, { within: WEEK_CLOSED_MS })).catch(e => { log(`[week] ${e.message}`); return null; }) : null;
+    const [best, on] = await Promise.all([forecast, shut]);
+    clearTimeout(timer);
+    const known = new Map(on ? list.map(day => [day, on(day)]) : []);
+    const closures = known.size ? [...known.values()][0].known : false;
+    res.json({ key: r.key, forecast: best !== null, closures, days: week.cells(list, best, day => (known.has(day) ? known.get(day).stretches : [])) });
+  }));
+  // and which of those routes on which day
+  api.post('/week', wrap((req, res) => res.json(week.plan(req.body))));
+
   api.post('/novelty', wrap((req, res) => {
     const r = routeOf(req.body), { share, newKm, totalKm, stretches } = fresh.novelty(r);
     res.json({ key: r.key, share, newKm, totalKm, stretches });
@@ -262,6 +290,8 @@ function create({ cairn, route, style, wx, fresh, suggest, pois = { near: async 
   });
 
   router.use('/api', api);
+  // asked about anew every time, so that a new version of the worker is picked up
+  router.get('/sw.js', (_req, res) => res.sendFile(path.join(__dirname, 'public', 'sw.js'), { cacheControl: false, headers: { 'Cache-Control': 'no-cache', 'Content-Security-Policy': SW_CSP } }));
   router.use(express.static(path.join(__dirname, 'public')));
 
   app.get('/', (_req, res) => res.redirect('/routes/'));

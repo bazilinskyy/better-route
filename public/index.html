@@ -2,7 +2,7 @@
 <!-- The one page: the map, the toolbar over it, and below it the sheet with the elevation profile, the saved routes and
      the suggestions. Scripts: state.js (the shared state and events), map.js, profile.js, saved.js, weather.js (the
      strip under the profile, the start time), layers.js (climbs, signed routes, the coloured line), files.js (GPX and
-     FIT, other ways), suggestions.js. -->
+     FIT, other ways), offline.js (without a connection; sw.js is its worker), suggestions.js. -->
 <html lang="en">
 <head>
   <meta charset="utf-8">
@@ -10,6 +10,13 @@
   <title>better-route</title>
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css" integrity="sha384-c6Rcwz4e4CITMbu/NBmnNS8yN2sC3cUElMEMfP3vqqKFp7GOYaaBBCqmaWBjmkjb" crossorigin="anonymous">
   <link rel="stylesheet" href="style.css">
+  <link rel="manifest" href="manifest.webmanifest" crossorigin="use-credentials">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icon-180.png">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="better-route">
+  <meta name="theme-color" content="#d6336c">
 </head>
 <body>
   <main id="stage">
@@ -38,6 +45,7 @@
         <button type="button" data-panel="saved">Saved</button>
         <button type="button" data-panel="suggestions">Suggest</button>
         <button type="button" data-panel="pace">Pace</button>
+        <button type="button" data-panel="week">Week</button>
       </nav>
     </header>
     <div id="sheet-body">
@@ -57,10 +65,12 @@
       </div>
       <div class="panel" id="panel-suggestions"><div id="suggestions"></div></div>
       <div class="panel" id="panel-pace"><div id="pace"></div></div>
+      <div class="panel" id="panel-week"><div id="week"></div></div>
     </div>
   </section>
 
   <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js" integrity="sha384-NElt3Op+9NBMCYaef5HxeJmU4Xeard/Lku8ek6hoPTvYkQPh3zLIrJP7KiRocsxO" crossorigin="anonymous"></script>
+  <script src="offline.js"></script>
   <script src="state.js"></script>
   <script src="map.js"></script>
   <script src="profile.js"></script>
@@ -70,5 +80,6 @@
   <script src="files.js"></script>
   <script src="suggestions.js"></script>
   <script src="pace.js"></script>
+  <script src="week.js"></script>
 </body>
 </html>

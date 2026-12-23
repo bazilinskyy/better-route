@@ -70,7 +70,10 @@
   });
   const bodyOf = (s, more) => ({ sport: s.sport, waypoints: s.waypoints, pts: s.pts, ways: s.ways, ...more });
   // the server's copy of a route, null when it is deleted
-  const stored = id => BR.api(`routes/${id}`).catch(e => { if (e.status === 404) return null; throw e; });
+  // a kept copy is not the server's: nothing is written on the strength of it
+  const stored = id => BR.api(`routes/${id}`).then(
+    r => { if (r.kept) throw Object.assign(new Error('No connection: saving needs a connection.'), { offline: true }); return r; },
+    e => { if (e.status === 404) return null; throw e; });
 
   function madeUp(sport, km, when) {
     const two = n => String(n).padStart(2, '0');
@@ -140,7 +143,7 @@
         try {
           BR.load(await inTurn(() => BR.api(`routes/${r.id}`)));
           BR.openPanel('profile');
-        } catch (e) { alert(e.message); }
+        } catch (e) { alert(e.offline ? 'No connection: this route was not opened before, so it needs a connection.' : e.message); }
       });
       const del = element('button', { type: 'button', textContent: 'Delete' });
       del.addEventListener('click', async () => {
@@ -164,6 +167,7 @@
     });
     if (!items.length) items.push(element('p', { textContent: 'No saved routes yet.' }));
     if (trouble) items.unshift(troubleNote());
+    if (routes.kept) items.unshift(element('p', { textContent: `${BR.asOf('list', routes.at)}.` }));
     list.replaceChildren(...items);
   }
 
@@ -229,5 +233,11 @@
   });
 
   document.querySelector('#tabs button[data-panel="saved"]').addEventListener('click', refresh);
+  // back again: save what waited, and read the list anew
+  document.addEventListener('connectionchange', () => {
+    if (BRNet.offline) return;
+    if (BR.route && !BR.stale) autosave();
+    refresh();
+  });
   refresh();
 })();

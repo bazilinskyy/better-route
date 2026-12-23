@@ -2,7 +2,8 @@
 // The map and the drawing of a route: tap to add a waypoint, drag one to move it, tap it to remove it, undo, clear and
 // the sport. The server routes through the waypoints; while one request runs, later changes wait and only the newest
 // is asked for. Also: the line of the route, the dot that follows the profile, "Locate", and BR.pick (the next tap is
-// the answer to a question of another script, not a waypoint).
+// the answer to a question of another script, not a waypoint). Without a connection a change that needs routing is
+// taken back (Retry makes it again); going back to waypoints that were routed before needs none.
 
 (() => {
   const map = L.map('map', { zoomControl: false });
@@ -23,6 +24,10 @@
   const markers = L.layerGroup().addTo(map);
   const history = [];  // the waypoints before each change, for undo
   let busy = false, me = null;
+  const routed = new WeakMap();  // waypoints -> the route that was made through them
+  let good = BR.stale ? null : { waypoints: BR.waypoints, sport: BR.sport };  // the last that has its route
+  let again = null;  // what Retry makes again
+  if (good && BR.route) routed.set(BR.waypoints, BR.route);
 
   const $ = id => document.getElementById(id);
   function status(text, retry = false) {
@@ -81,12 +86,34 @@
     status('Routing ...');
     try {
       const route = await BR.api('plan', 'POST', { waypoints, sport });
-      if (!outdated()) { BR.stale = false; status(''); BR.setRoute(route); }
+      routed.set(waypoints, route);
+      if (!outdated()) { BR.stale = false; good = { waypoints, sport }; status(''); BR.setRoute(route); }
     } catch (e) {
-      if (!outdated()) { status(e.message, true); BR.setRoute(BR.route); }  // the old line stays; nothing to save
+      if (!outdated()) {
+        if (e.offline && good) takeBack(waypoints, sport);
+        else { status(e.message, true); BR.setRoute(BR.route); }  // the old line stays; nothing to save
+      }
     }
     busy = false;
     if (outdated() && BR.stale) request();
+  }
+
+  // no connection: the route these waypoints had before, else back to the last that has one
+  function takeBack(waypoints, sport) {
+    const had = routed.get(waypoints);
+    if (had && had.sport === sport) {
+      good = { waypoints, sport };
+      BR.stale = false;
+      status('');
+      BR.setRoute(had);
+      return;
+    }
+    if (history[history.length - 1] === good.waypoints) history.pop();
+    Object.assign(BR, { waypoints: good.waypoints, sport: good.sport, stale: false });
+    again = () => { BR.sport = sport; change(waypoints); };
+    status('No connection: drawing a route needs a connection.', true);
+    drawMarkers();
+    BR.setRoute(BR.route);
   }
 
   // a saved, imported or suggested route becomes the working route
@@ -97,6 +124,9 @@
     drawMarkers();
     const { sport, pts, km, gain, loss, key, ways, surfaces } = saved;
     BR.setRoute({ sport, pts, km, gain, loss, key, ways, surfaces });
+    good = { waypoints: BR.waypoints, sport };
+    routed.set(BR.waypoints, BR.route);
+    again = null;
     map.fitBounds(line.getBounds(), { padding: [50, 50] });
   };
 
@@ -151,7 +181,7 @@
     buttons();
     if (BR.waypoints.length >= 2) replan();
   }));
-  $('retry').addEventListener('click', replan);
+  $('retry').addEventListener('click', () => { const redo = again; again = null; if (redo) redo(); else replan(); });
   $('locate').addEventListener('click', () => { status('Finding you ...'); map.locate({ setView: true, maxZoom: 14, enableHighAccuracy: true }); });
   map.on('locationfound', e => {
     status('');

@@ -4,6 +4,11 @@
 // Events on document: "routechange" (detail: BR.route) when the route changes or goes, "routehover" (detail: the
 // point's index in pts, or null) when a point of it is pointed at, "startchange" when the start time changes. Set the
 // route only through BR.setRoute, the start only through BR.setStart.
+//
+// Requests are made here (BR.api, BR.routeCall), and so is what happens without a connection (offline.js keeps the
+// answers): what was last received about your places, saved routes and the current route is given again, marked with
+// .kept (true) and .at (when it came; every answer has it), and BR.asOf says so in words. A request that has no kept
+// answer fails with .offline (true). Nothing that changes something is ever answered from what was kept.
 
 const BR = (() => {
   const KEY = 'better-route';
@@ -40,29 +45,109 @@ const BR = (() => {
   // nothing is shown as failed while the page leaves
   BR.signedIn = async res => {
     if (res.status !== 401 || !res.headers.get('X-Better-Route-Login')) return;
+    await BRNet.wipe(false);  // what was kept is not for who is signed out
     location.href = `login?next=${encodeURIComponent(location.pathname + location.search)}`;
     await new Promise(() => {});
   };
 
-  BR.api = async (url, method = 'GET', body) => {
-    const res = await fetch(`api/${url}`, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body && JSON.stringify(body) });
+  const noConnection = () => Object.assign(new Error('No connection: this needs a connection.'), { offline: true });
+
+  // one request, as it is
+  async function send(url, method = 'GET', body, signal) {
+    let res;
+    try {
+      res = await fetch(`api/${url}`, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body && JSON.stringify(body), signal });
+    } catch (_) { throw noConnection(); }
     await BR.signedIn(res);
     const data = await res.json().catch(() => null);
-    // an answer that is not ours (the tunnel's own page) says little to you
+    // not ours: the tunnel's own page when it cannot reach the planner, or an answer cut off
+    if (data === null && (res.ok || res.status >= 500)) throw noConnection();
     if (!res.ok || data === null) throw Object.assign(new Error((data && data.error) || `The planner does not answer (${res.status}), try again`), { status: res.status });
+    return data;
+  }
+
+  // answers that are not changes, and may be given again later
+  const KEEP = /^(config|climbs|places|checks|style\/\w+|routes(\/[\w-]+)?)$/;
+  // about a route (BR.routeCall), and how long a weak signal is waited for when there is a kept answer (ms)
+  const ROUTE_KEEP = { weather: 20000, novelty: 20000, best: 30000, closures: 60000, pois: 60000 };
+
+  const mark = (data, at, kept) => (data && typeof data === 'object'
+    ? Object.defineProperties(data, { at: { value: at, configurable: true }, kept: { value: kept, configurable: true } }) : data);
+  // half an answer (a map server did not answer) does not take the place of a whole one
+  const worse = (data, old) => Boolean(old) && ((data.partial && !old.data.partial) || (data.known === false && Boolean(old.data.known)));
+
+  // run(signal) makes the request; name: what its answer is kept as, or null for one that is not kept
+  async function keeping(name, wait, run) {
+    const old = name ? await BRNet.read(name) : null;
+    if (old && navigator.onLine === false) return mark(old.data, old.at, true);
+    const stop = new AbortController(), timer = old ? setTimeout(() => stop.abort(), wait) : null;
+    try {
+      const data = await run(stop.signal);
+      BRNet.found();
+      if (name && !worse(data, old)) BRNet.save(name, data);
+      return mark(data, Date.now(), false);
+    } catch (e) {
+      if (e.offline) {
+        BRNet.lost();
+        if (old) return mark(old.data, old.at, true);
+      } else if (e.status) {
+        BRNet.found();
+        if (name && e.status === 404) BRNet.drop(name);
+      }
+      throw e;
+    } finally { clearTimeout(timer); }
+  }
+
+  // a saved route was made, changed or deleted: what is kept of it, and the list, follow
+  function changed(url, method, data) {
+    const id = method === 'POST' ? data.id : url.split('/')[1];
+    if (method === 'DELETE') BRNet.drop(`routes/${id}`);
+    else if (data.pts) BRNet.save(`routes/${id}`, data);
+    BR.api('routes').catch(() => { /* the kept list stays */ });
+  }
+
+  BR.api = async (url, method = 'GET', body) => {
+    const data = await keeping(method === 'GET' && KEEP.test(url) ? url : null, 8000, signal => send(url, method, body, signal));
+    if (method !== 'GET' && /^routes(\/[\w-]+)?$/.test(url)) changed(url, method, data);
     return data;
   };
 
-  // as BR.api, about the working route: the server knows it by its key, and is sent its points only when it does not
-  BR.routeCall = async (url, more = {}, call = BR.api) => {
-    const r = BR.route;
-    const send = body => call(url, 'POST', { ...more, ...body });
-    if (r.key) {
-      try { return await send({ key: r.key }); } catch (e) { if (e.status !== 409) throw e; }
+  // which route an answer is about: its sport and points, in short
+  const printed = new WeakMap();
+  function print(r) {
+    if (!printed.has(r)) {
+      const text = JSON.stringify([r.sport, r.pts]);
+      let h = 2166136261;
+      for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619);
+      printed.set(r, `${text.length}-${h >>> 0}`);
     }
-    const answer = await send({ route: { sport: r.sport, pts: r.pts } });
-    if (answer.key && BR.route === r) r.key = answer.key;
-    return answer;
+    return printed.get(r);
+  }
+
+  // as BR.api, about the working route: the server knows it by its key, and is sent its points only when it does not
+  BR.routeCall = async (url, more = {}, call = send) => {
+    const r = BR.route;
+    const keep = call === send && Object.hasOwn(ROUTE_KEEP, url);
+    return keeping(keep ? `${url}:${print(r)}` : null, ROUTE_KEEP[url], async signal => {
+      const post = async body => {
+        try { return await call(url, 'POST', { ...more, ...body }, signal); } catch (e) {
+          if (e instanceof TypeError && /fetch|network|load/i.test(e.message)) throw noConnection();  // a caller's own fetch
+          throw e;
+        }
+      };
+      if (r.key) {
+        try { return await post({ key: r.key }); } catch (e) { if (e.status !== 409) throw e; }
+      }
+      const answer = await post({ route: { sport: r.sport, pts: r.pts } });
+      if (answer.key && BR.route === r) r.key = answer.key;
+      return answer;
+    });
+  };
+
+  // 'No connection: weather as of 14:20 today', for what is shown of an answer that came at `at`
+  BR.asOf = (what, at) => {
+    const d = new Date(at), today = d.toDateString() === new Date().toDateString();
+    return `No connection: ${what} as of ${BR.clock(d.getHours() * 60 + d.getMinutes())} ${today ? 'today' : `on ${BR.dayName(dayOf(d))}`}`;
   };
 
   // --- the start time ---

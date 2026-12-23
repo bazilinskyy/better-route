@@ -5,6 +5,7 @@
 // "weatherchange". All times are those of the place.
 // Under the strip, in words: snow, thunderstorms with the latest sensible start, and closed stretches of the route,
 // which are asked for by themselves (they can take a while the first time in an area) and drawn on the map.
+// Without a connection the kept forecast is shown, and says since when it is.
 
 (() => {
   const box = document.getElementById('weather-strip');
@@ -43,16 +44,31 @@
     timer = setTimeout(async () => {
       note.textContent = 'Reading the forecast ...';
       let answer = null;
-      try { answer = await BR.routeCall('weather', { local: BR.local() }); } catch (e) { if (mine === asked) note.textContent = e.message; }
-      if (mine !== asked) return;
-      if (answer) {
-        const nextDay = answer.arrival.slice(0, 10) > answer.local.slice(0, 10) ? ' (next day)' : '';
-        note.textContent = `${BR.hours(answer.duration.elapsed)}${answer.duration.likely ? ` (likely ${answer.duration.likely.elapsed.map(BR.hours).join(' to ')})` : ''}, ${answer.local.slice(11)} to ${answer.arrival.slice(11)}${nextDay}. ${answer.summary.why.join(', ')}.`;
+      try { answer = await BR.routeCall('weather', { local: BR.local() }); } catch (e) {
+        if (mine === asked) note.textContent = e.offline ? 'No connection, and no forecast is kept for this route.' : e.message;
       }
+      if (mine !== asked) return;
       set(answer);
+      if (answer) say();
       askClosed(mine);
     }, wait);
   }
+
+  // the times in words; an old forecast never without saying so
+  function say() {
+    const w = BR.weather;
+    note.classList.toggle('old', Boolean(w && (w.kept || BRNet.offline)));
+    if (!w) return;
+    const nextDay = w.arrival.slice(0, 10) > w.local.slice(0, 10) ? ' (next day)' : '';
+    const old = w.kept || BRNet.offline ? `${BR.asOf('weather', w.at)}, for a start ${BR.dayName(w.local.slice(0, 10))}. ` : '';
+    note.textContent = `${old}${BR.hours(w.duration.elapsed)}${w.duration.likely ? ` (likely ${w.duration.likely.elapsed.map(BR.hours).join(' to ')})` : ''}, ${w.local.slice(11)} to ${w.arrival.slice(11)}${nextDay}. ${w.summary.why.join(', ')}.`;
+  }
+  const STALE = 30 * 60e3;  // a forecast this old is read again when the page is looked at again
+  document.addEventListener('connectionchange', () => {
+    if (!BR.weather) return;
+    if (!BRNet.offline && BR.weather.kept) ask(0); else say();
+  });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && BR.weather && Date.now() - BR.weather.at > STALE) ask(0); });
 
   // --- what may stop you ---
 
@@ -63,19 +79,21 @@
   async function askClosed(mine, times = TIMES) {
     clearTimeout(later);
     const r = BR.route, { day: on } = BR.start;
-    if (closures && closures.known === true && closures.route === r && closures.day === on) return;
+    if (closures && closures.known === true && !closures.kept && closures.route === r && closures.day === on) return;
     if (!closures || closures.route !== r || closures.day !== on) {
       closures = null;
       closedFor = 'Looking for closed roads ...';
       warn();
     }
     let answer = null;
-    try { answer = await BR.routeCall('closures', { local: BR.local() }); } catch (_) { /* said below */ }
+    let none = false;
+    try { answer = await BR.routeCall('closures', { local: BR.local() }); } catch (e) { none = e.offline; }
     if (mine !== asked && (BR.route !== r || BR.start.day !== on)) return;
-    closures = answer && { ...answer, route: r };
+    closures = answer && { ...answer, route: r, kept: answer.kept };
     if (times && !(answer && answer.known === true)) later = setTimeout(() => { if (BR.route === r && BR.start.day === on) askClosed(asked, times - 1); }, AGAIN);
-    closedFor = !answer || !answer.known ? 'Closed roads are not known: the map server does not answer. Check them yourself.'
+    closedFor = !answer || !answer.known ? `Closed roads are not known: ${none ? 'no connection' : 'the map server does not answer'}. Check them yourself.`
       : answer.known === 'part' ? 'Closed roads are known for a part of the route only.' : '';
+    if (answer && answer.kept) closedFor = `${BR.asOf('closed roads', answer.at)}, for ${BR.dayName(answer.day)}. ${closedFor}`;
     warn();
   }
 
@@ -233,9 +251,9 @@
     bestButton.disabled = true;
     best.replaceChildren('Comparing start times ...');
     try {
-      const { days } = await BR.routeCall('best', { days: 4 });
+      const answer = await BR.routeCall('best', { days: 4 }), { days } = answer;
       if (BR.route !== r) return;
-      best.replaceChildren(...days.map(d => {
+      best.replaceChildren(answer.kept ? BR.asOf('best starts', answer.at) : '', ...days.map(d => {
         const b = BR.el('button', { type: 'button' }, BR.el('strong', { textContent: `${BR.dayName(d.day)} ${d.local.slice(11)}` }),
           BR.el('small', { textContent: `${d.score === null ? '' : `${Math.round(d.score * 100)}/100 · `}${d.why.slice(0, 3).join(', ')}` }));
         b.addEventListener('click', () => BR.setStart(d.day, +d.local.slice(11, 13) * 60 + +d.local.slice(14, 16)));

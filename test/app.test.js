@@ -196,3 +196,41 @@ test('places along a route, and in an export when asked', async t => {
   assert.ok(withThem.filter(x => x === 4).length <= 8);
   assert.ok(withThem.length > without.length && withThem.length <= 40);
 });
+
+test('the week: days of a route with closures, then the assignment; an unreadable forecast is said', async t => {
+  const closed = { along: async () => day => ({ known: true, stretches: day === '2026-07-14' ? [{ level: 'closed', text: 'Pass: closed' }] : [] }) };
+  const { ask } = await setup(t, { closed });
+  const got = (await ask('week/route', 'POST', { route: ROUTE, from: '2026-07-14', days: 2 })).json;
+  assert.deepStrictEqual([got.forecast, got.closures, got.days.map(d => d.closed)], [true, true, [['Pass: closed'], []]]);
+  const plan = await ask('week', 'POST', { days: ['2026-07-14', '2026-07-15'], routes: [{ id: 'a', name: 'A', days: got.days }] });
+  assert.deepStrictEqual(plan.json.days.map(d => d.id), [null, 'a']);
+  assert.strictEqual((await ask('week/route', 'POST', { route: ROUTE, from: '2026-07-14', days: 8 })).status, 400);
+  assert.strictEqual((await ask('week', 'POST', {})).status, 400);
+  const down = await setup(t, { wx: { along: async () => { throw new Error('fetch failed'); }, bestStart: async () => { throw new Error('fetch failed'); } } });
+  const none = (await down.ask('week/route', 'POST', { route: ROUTE, from: '2026-07-14', days: 1 })).json;
+  assert.deepStrictEqual([none.forecast, none.closures, none.days[0].score], [false, false, null]);
+});
+
+test('the worker is asked about anew each time and may fetch what it keeps; the page may start it', async t => {
+  const { base } = await setup(t);
+  const csp = (await fetch(base)).headers.get('content-security-policy');
+  assert.match(csp, /worker-src 'self'(;|$)/);
+  assert.match(csp, /manifest-src 'self'(;|$)/);
+  assert.match(csp, /connect-src 'self';/);  // the page itself: still only its own server
+  const sw = await fetch(`${base}sw.js`);
+  assert.strictEqual(sw.status, 200);
+  assert.match(sw.headers.get('content-type'), /javascript/);
+  assert.strictEqual(sw.headers.get('cache-control'), 'no-cache');
+  assert.match(sw.headers.get('content-security-policy'), /connect-src 'self' https:\/\/cdnjs\.cloudflare\.com\/ajax\/libs\/leaflet\/1\.9\.4\/ https:\/\/tile\.openstreetmap\.org/);
+  const manifest = await fetch(`${base}manifest.webmanifest`);
+  assert.match(manifest.headers.get('content-type'), /manifest\+json/);
+  for (const icon of (await manifest.json()).icons) assert.strictEqual((await fetch(new URL(icon.src, base))).status, 200);
+});
+
+test('from elsewhere and not signed in: the icons only', async t => {
+  const auth = require('../auth').create({ password: 'sesame-test' });
+  const { base } = await setup(t, { auth });
+  const get = async p => (await fetch(`${base}${p}`, { redirect: 'manual', headers: { 'X-Forwarded-For': '203.0.113.9' } })).status;
+  for (const icon of ['icon.svg', 'icon-180.png', 'icon-512.png']) assert.strictEqual(await get(icon), 200);
+  for (const file of ['sw.js', 'manifest.webmanifest', 'offline.js']) assert.strictEqual(await get(file), 401);
+});
