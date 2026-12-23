@@ -90,7 +90,7 @@
       if (!outdated()) { BR.stale = false; good = { waypoints, sport }; status(''); BR.setRoute(route); }
     } catch (e) {
       if (!outdated()) {
-        if (e.offline && good) takeBack(waypoints, sport);
+        if (e.offline && good) takeBack(waypoints, sport, e.slow);
         else { status(e.message, true); BR.setRoute(BR.route); }  // the old line stays; nothing to save
       }
     }
@@ -98,8 +98,8 @@
     if (outdated() && BR.stale) request();
   }
 
-  // no connection: the route these waypoints had before, else back to the last that has one
-  function takeBack(waypoints, sport) {
+  // no connection, or no answer in time (slow): the route these waypoints had before, else back to the last that has one
+  function takeBack(waypoints, sport, slow) {
     const had = routed.get(waypoints);
     if (had && had.sport === sport) {
       good = { waypoints, sport };
@@ -111,7 +111,7 @@
     if (history[history.length - 1] === good.waypoints) history.pop();
     Object.assign(BR, { waypoints: good.waypoints, sport: good.sport, stale: false });
     again = () => { BR.sport = sport; change(waypoints); };
-    status('No connection: drawing a route needs a connection.', true);
+    status(slow ? 'The routing server took too long. Try again, or put the points closer together.' : 'No connection: drawing a route needs a connection.', true);
     drawMarkers();
     BR.setRoute(BR.route);
   }

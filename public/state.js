@@ -51,23 +51,28 @@ const BR = (() => {
   };
 
   const noConnection = () => Object.assign(new Error('No connection: this needs a connection.'), { offline: true });
+  // the phone or the tunnel gave up waiting, after about a minute: handled as no answer (.offline), but the connection
+  // is not said to be lost
+  const SLOW_MS = 40000;
+  const tooSlow = () => Object.assign(new Error('This took too long and was given up: try again.'), { offline: true, slow: true });
 
   // one request, as it is
   async function send(url, method = 'GET', body, signal) {
     let res;
+    const began = Date.now();
     try {
       res = await fetch(`api/${url}`, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body && JSON.stringify(body), signal });
-    } catch (_) { throw noConnection(); }
+    } catch (_) { throw Date.now() - began > SLOW_MS && navigator.onLine !== false && !(signal && signal.aborted) ? tooSlow() : noConnection(); }
     await BR.signedIn(res);
     const data = await res.json().catch(() => null);
-    // not ours: the tunnel's own page when it cannot reach the planner, or an answer cut off
-    if (data === null && (res.ok || res.status >= 500)) throw noConnection();
+    // not ours: the tunnel's own page when it cannot reach the planner or waited too long for it, or an answer cut off
+    if (data === null && (res.ok || res.status >= 500)) throw [504, 524].includes(res.status) ? tooSlow() : noConnection();
     if (!res.ok || data === null) throw Object.assign(new Error((data && data.error) || `The planner does not answer (${res.status}), try again`), { status: res.status });
     return data;
   }
 
   // answers that are not changes, and may be given again later
-  const KEEP = /^(config|climbs|places|checks|style\/\w+|routes(\/[\w-]+)?)$/;
+  const KEEP = /^(config|climbs|places|checks|briefing|style\/\w+|routes(\/[\w-]+)?)$/;
   // about a route (BR.routeCall), and how long a weak signal is waited for when there is a kept answer (ms)
   const ROUTE_KEEP = { weather: 20000, novelty: 20000, best: 30000, closures: 60000, pois: 60000 };
 
@@ -88,7 +93,7 @@ const BR = (() => {
       return mark(data, Date.now(), false);
     } catch (e) {
       if (e.offline) {
-        BRNet.lost();
+        if (!e.slow) BRNet.lost();
         if (old) return mark(old.data, old.at, true);
       } else if (e.status) {
         BRNet.found();
@@ -179,7 +184,7 @@ const BR = (() => {
     return e;
   };
 
-  // open a panel of the sheet: 'profile', 'saved' or 'suggestions'
+  // open a panel of the sheet: 'profile', 'saved', 'suggestions', 'pace', 'week' or 'tomorrow'
   BR.openPanel = name => {
     document.querySelectorAll('.panel').forEach(p => p.classList.toggle('open', p.id === `panel-${name}`));
     document.querySelectorAll('#tabs button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.panel === name)));

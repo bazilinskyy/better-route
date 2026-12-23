@@ -2,7 +2,8 @@
 <!-- The one page: the map, the toolbar over it, and below it the sheet with the elevation profile, the saved routes and
      the suggestions. Scripts: state.js (the shared state and events), map.js, profile.js, saved.js, weather.js (the
      strip under the profile, the start time), layers.js (climbs, signed routes, the coloured line), files.js (GPX and
-     FIT, other ways), offline.js (without a connection; sw.js is its worker), suggestions.js. -->
+     FIT, other ways), offline.js (without a connection; sw.js is its worker), suggestions.js, pace.js, week.js,
+     tomorrow.js (the evening-before briefing), notify.js (notifications). -->
 <html lang="en">
 <head>
   <meta charset="utf-8">
@@ -46,6 +47,7 @@
         <button type="button" data-panel="suggestions">Suggest</button>
         <button type="button" data-panel="pace">Pace</button>
         <button type="button" data-panel="week">Week</button>
+        <button type="button" data-panel="tomorrow">Tomorrow</button>
       </nav>
     </header>
     <div id="sheet-body">
@@ -66,6 +68,7 @@
       <div class="panel" id="panel-suggestions"><div id="suggestions"></div></div>
       <div class="panel" id="panel-pace"><div id="pace"></div></div>
       <div class="panel" id="panel-week"><div id="week"></div></div>
+      <div class="panel" id="panel-tomorrow"><div id="tomorrow"></div><div id="notify"></div></div>
     </div>
   </section>
 
@@ -81,5 +84,7 @@
   <script src="suggestions.js"></script>
   <script src="pace.js"></script>
   <script src="week.js"></script>
+  <script src="tomorrow.js"></script>
+  <script src="notify.js"></script>
 </body>
 </html>

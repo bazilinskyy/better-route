@@ -1,7 +1,10 @@
 'use strict';
-// Routes. plan() routes through waypoints with the public BRouter server (https://brouter.de/brouter, GeoJSON with
-// heights): one profile per sport, at most about one request a second with an identifying User-Agent, and every answer
-// kept in <dataDir>/cache/brouter/ (named by a hash of the request), so the same route is asked for only once.
+// Routes. plan() routes through waypoints with BRouter (GeoJSON with heights), one profile per sport, and every answer
+// is kept in <dataDir>/cache/brouter/ (named by a hash of the request), so the same route is asked for only once.
+// Who is asked: a BRouter on this computer when there is one (config "brouter_local") and it has the map files of the
+// region (segments.js, which fetches the missing ones for the next time): it answers in a fraction of a second. Else,
+// and when that one fails, the public server (https://brouter.de/brouter), which can take many seconds: at most about
+// one request a second with an identifying User-Agent, one at a time.
 // Saved routes are one JSON file each in <dataDir>/routes/. A route is { sport, pts: [[lat, lon, ele], ...],
 // km: [distance at each point], gain, loss }.
 //
@@ -176,9 +179,25 @@ async function fetchJSON(url, headers) {
 }
 
 // getJSON(url, headers) -> parsed JSON (throws on failure); the default uses fetch
-function create({ getJSON = fetchJSON, dataDir, userAgent, spacing = SPACING_MS }) {
+// local: the address of a BRouter on this computer ('' for none); segments: its map files (segments.js), or null when
+// it is taken to have them all
+function create({ getJSON = fetchJSON, dataDir, userAgent, spacing = SPACING_MS, local = '', segments = null, log = console.log }) {
   const cacheDir = path.join(dataDir, 'cache', 'brouter'), routeDir = path.join(dataDir, 'routes');
-  let queue = Promise.resolve(), last = 0;
+  let queue = Promise.resolve(), last = 0, asked = 0;
+
+  // the BRouter on this computer: not queued, as it serves nobody else; null when it cannot answer this one
+  async function here(waypoints, query) {
+    if (segments) {
+      const names = segments.needed(waypoints);
+      if (!segments.ready(names)) { segments.want(names); return null; }
+    }
+    try { return await getJSON(`${local}?${query}`, {}); } catch (e) {
+      const missing = /datafile (\w+)\.rd5 not found/.exec(e.message);
+      if (missing && segments) segments.want([missing[1]]);
+      else log(`[route] the BRouter here: ${e.message}`);
+      return null;
+    }
+  }
 
   // one request at a time, spaced
   function throttled(url) {
@@ -208,17 +227,21 @@ function create({ getJSON = fetchJSON, dataDir, userAgent, spacing = SPACING_MS 
     const alternative = opts.alternative ?? 0;
     if (![0, 1, 2, 3].includes(alternative)) throw fail(400, 'alternative must be 0 to 3');
     const lonlats = waypoints.map(p => `${p[1].toFixed(6)},${p[0].toFixed(6)}`).join('%7C');
-    const url = `${BROUTER}?lonlats=${lonlats}&profile=${PROFILES[sport]}&alternativeidx=${alternative}&format=geojson`;
+    const query = `lonlats=${lonlats}&profile=${PROFILES[sport]}&alternativeidx=${alternative}&format=geojson`;
+    const url = `${BROUTER}?${query}`;  // also what the answer is kept under, whoever gave it
     const file = path.join(cacheDir, crypto.createHash('sha1').update(url).digest('hex') + '.json');
     const kept = readJSON(file);  // the points alone (as they were kept before), or { pts, ways }
     let pts = Array.isArray(kept) ? kept : kept && kept.pts, ways = kept && !Array.isArray(kept) ? kept.ways : undefined;
     if (!pts) {
-      let answer;
-      try {
-        answer = await throttled(url);
-      } catch (e) {
-        if (!/watchdog/.test(e.message)) throw e.status ? e : fail(502, `BRouter: ${e.message}`);
-        answer = await throttled(url);  // the server was busy and gave up: once more
+      let answer = local ? await here(waypoints, query) : null;
+      if (!answer) {
+        asked++;
+        try {
+          answer = await throttled(url);
+        } catch (e) {
+          if (!/watchdog/.test(e.message)) throw e.status ? e : fail(502, `BRouter: ${e.message}`);
+          answer = await throttled(url);  // the server was busy and gave up: once more
+        }
       }
       pts = fromGeoJSON(answer);
       ways = waysOf(answer, distances(pts));
@@ -274,7 +297,8 @@ function create({ getJSON = fetchJSON, dataDir, userAgent, spacing = SPACING_MS 
     return true;
   }
 
-  return { plan, list, get, save, remove };
+  // asked: how often the public server was asked so far (who asks a lot paces itself by it)
+  return { plan, list, get, save, remove, asked: () => asked };
 }
 
-module.exports = { create, PROFILES, distances, climbing, wayOf, summarise };
+module.exports = { create, PROFILES, metres, distances, climbing, wayOf, summarise };

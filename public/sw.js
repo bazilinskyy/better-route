@@ -7,6 +7,9 @@
 // - the map tiles that were looked at, at most TILE_CAP, the oldest dropped. A tile is used while the tile server says it
 //   is fresh, then asked for again; the old one serves only when that fails. Nothing is fetched ahead: the tile usage
 //   policy of openstreetmap.org allows no prefetching and no "download for offline".
+// It also shows the notifications the server pushes (push.js sends them, notify.js turns them on). Each push is shown,
+// with words of its own when it cannot be read: iOS ends a subscription that receives pushes and shows nothing. A tap
+// brings up the page's Tomorrow panel. Signing out ends the subscription.
 
 const PAGE = 'br-page-1', LIB = 'br-lib-1', TILES = 'br-tiles-1', DATA = 'br-data-1';  // offline.js has these too
 const ROOT = new URL('./', self.location.href).href;  // .../routes/
@@ -81,8 +84,18 @@ async function tile(event, request) {
   return first && first.ok ? first : old;
 }
 
+// signing out: the server is told first, while the login still holds, then the browser's subscription ends
+async function quit() {
+  const sub = await self.registration?.pushManager?.getSubscription();
+  if (!sub) return;
+  const told = fetch(`${ROOT}api/push`, { method: 'DELETE', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ endpoint: sub.endpoint }) });
+  await Promise.race([told.catch(() => {}), after(WAIT)]);
+  await sub.unsubscribe();
+}
+
 async function login(event, path) {
   if (/^logout/i.test(path)) {
+    await quit().catch(() => {});
     await wipe(true);
     return fetch(event.request).catch(() => said('No connection: the copies kept on this phone are removed, but you are still signed in. Open this again with a connection to sign out.\n'));
   }
@@ -112,6 +125,37 @@ self.addEventListener('message', event => {
     const res = await fetch(url, lib ? { mode: 'cors', credentials: 'omit' } : { credentials: 'same-origin' });
     if (good(res)) await put(name, url, res);
   }).map(p => p.catch(() => {}))));
+});
+
+async function show(data) {
+  let message = null;
+  try { message = data.json(); } catch (_) { /* none, or not JSON: the plain words below */ }
+  const text = v => (typeof v === 'string' ? v : '');
+  const { title, body, url, tag } = message || {};
+  await self.registration.showNotification(text(title) || 'better-route', {
+    body: text(body) || (text(title) ? '' : 'There is news about your trip: open the planner.'),
+    icon: 'icon-180.png', data: { url: text(url) },
+    ...(text(tag) ? { tag, renotify: true } : {})  // it takes the old one's place, and is still announced
+  });
+}
+
+async function open(url) {
+  const pages = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+  const here = pages.find(c => isFile(own(plain(c.url))));
+  if (here) {
+    await here.focus().catch(() => {});
+    here.postMessage({ show: 'tomorrow' });
+    return;
+  }
+  let to = ROOT;
+  try { to = new URL(url || './', ROOT).href; } catch (_) { /* the front page */ }
+  await self.clients.openWindow(to.startsWith(ROOT) ? to : ROOT);
+}
+
+self.addEventListener('push', event => event.waitUntil(show(event.data)));
+self.addEventListener('notificationclick', event => {
+  event.notification.close();
+  event.waitUntil(open(event.notification.data && event.notification.data.url));
 });
 
 // It only takes over when it may fetch from elsewhere: served with the page's own rules (a server not yet restarted for

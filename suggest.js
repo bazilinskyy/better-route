@@ -18,9 +18,9 @@
 // closed on some of the days, only the others are looked at. When the closures or the snow cannot be known, a route
 // high up in the cold months gets a warning and is worth SNOWED.
 //
-// It takes a minute or two (BRouter's public server is asked every PAUSE_MS at most), so it is a job: start() answers
-// at once with its id, job() tells the progress and the results so far, stop() ends it with what it has. One job runs
-// at a time: a new one stops the one before.
+// It takes a minute or two with BRouter's public server (asked every PAUSE_MS at most) and seconds with a BRouter on
+// this computer, so it is a job: start() answers at once with its id, job() tells the progress and the results so
+// far, stop() ends it with what it has. One job runs at a time: a new one stops the one before; busy() says whether one is running (brief.js waits for that).
 
 const crypto = require('crypto');
 const starts = require('./starts');
@@ -41,7 +41,7 @@ const MAX_REQUESTS = 12;        // to BRouter, for one job
 const ENOUGH = 10;              // routes
 const KEEP = 6;                 // of them are told
 const PAUSE_MS = 3000;          // cairn gives brouter.de the same
-const CACHED_MS = 60;           // an answer this quick came from the cache: no pause after it
+const CACHED_MS = 60;           // an answer this quick came from the cache: no pause after it (when route.js cannot say who was asked)
 const JOBS_KEPT = 5;
 
 const FAMOUS = 15, KNOWN = 6;   // Wikipedia languages of a climb
@@ -376,16 +376,18 @@ function create({ route, style, wx, fresh, cairn, popular = null, closed = null,
       if (stopped()) return null;
       tell(`Routing: ${c.name}`);
       let waypoints = [q.start, ...c.via, end];
-      const began = Date.now();
+      // the pause is for the public server: not after an answer from the cache or from a BRouter on this computer
+      const began = Date.now(), before = route.asked ? route.asked() : null;
+      const waited = () => (before === null ? Date.now() - began > CACHED_MS : route.asked() > before);
       let r;
       job.requests++;
       try { r = await route.plan(waypoints, q.sport, { alternative }); } catch (e) {
-        lastAsk = now();
+        if (before === null || waited()) lastAsk = now();
         failures.push(e.message);
         log(`[suggest] ${c.kind}: ${e.message}`);
         return null;
       }
-      if (Date.now() - began > CACHED_MS) lastAsk = now();
+      if (waited()) lastAsk = now();
       if (stopped()) return null;
       if (c.kind === 'direction') {
         const cut = cutSpurs(r, c.via);
@@ -518,7 +520,8 @@ function create({ route, style, wx, fresh, cairn, popular = null, closed = null,
   }
 
   const wait = id => (jobs.get(id) ? jobs.get(id).done : Promise.resolve());
-  return { start, view, result, stop, wait };
+  const busy = () => [...jobs.values()].some(j => j.state === 'running');
+  return { start, view, result, stop, wait, busy };
 }
 
-module.exports = { create, climbsOn, cutSpurs, WEIGHTS, MAX_REQUESTS };
+module.exports = { create, climbsOn, cutSpurs, WEIGHTS, MAX_REQUESTS, HOURS };

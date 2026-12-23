@@ -234,3 +234,55 @@ test('from elsewhere and not signed in: the icons only', async t => {
   for (const icon of ['icon.svg', 'icon-180.png', 'icon-512.png']) assert.strictEqual(await get(icon), 200);
   for (const file of ['sw.js', 'manifest.webmanifest', 'offline.js']) assert.strictEqual(await get(file), 401);
 });
+
+test('the briefing: its state, settings, making one and an idea; not there without the module', async t => {
+  const asked = [];
+  const brief = {
+    status: async () => ({ settings: { on: true }, stay: null, making: null, briefing: null }),
+    update: input => { if (input.at === 'noon') throw Object.assign(new Error('at must be a time'), { status: 400 }); return { on: false }; },
+    start: async day => { asked.push(day); if (asked.length > 1) throw Object.assign(new Error('a briefing is being made'), { status: 409 }); return { making: { day: '2026-07-15', step: 'Starting' } }; },
+    idea: (day, n) => (day === '2026-07-15' && n === 1 ? { name: 'New loop', sport: 'ride', pts: PTS, km: PTS.map((_, i) => i) } : null)
+  };
+  const { ask } = await setup(t, { brief });
+  assert.strictEqual((await ask('briefing')).json.settings.on, true);
+  assert.deepStrictEqual((await ask('briefing/settings', 'PUT', { on: false })).json, { on: false });
+  assert.strictEqual((await ask('briefing/settings', 'PUT', { at: 'noon' })).status, 400);
+  const made = await ask('briefing', 'POST', { day: '2026-07-15' });
+  assert.deepStrictEqual([made.status, made.json.making.day, asked[0]], [202, '2026-07-15', '2026-07-15']);
+  assert.strictEqual((await ask('briefing', 'POST', {})).status, 409);
+  assert.ok((await ask('briefing/2026-07-15/1')).json.key);
+  assert.strictEqual((await ask('briefing/2026-07-15/0')).status, 404);
+  const without = await setup(t);
+  for (const [url, method] of [['briefing'], ['briefing/settings', 'PUT'], ['briefing', 'POST'], ['briefing/2026-07-15/1']]) {
+    assert.strictEqual((await without.ask(url, method, method && {})).status, 404);
+  }
+});
+
+test('a route that takes too long is said to, in time; asked again it is there', async t => {
+  let slow = true;
+  const answer = { sport: 'ride', pts: PTS, km: PTS.map((_, i) => i), gain: 0, loss: 0 };
+  const { ask } = await setup(t, { planMs: 30, route: { plan: () => new Promise(done => setTimeout(done, slow ? 200 : 0, answer)), get: () => null, list: () => [] } });
+  const late = await ask('plan', 'POST', { waypoints: [[45, 6], [45.1, 6]], sport: 'ride' });
+  assert.strictEqual(late.status, 504);
+  assert.match(late.json.error, /took too long/);
+  slow = false;
+  const now = await ask('plan', 'POST', { waypoints: [[45, 6], [45.1, 6]], sport: 'ride' });
+  assert.strictEqual(now.status, 200);
+  assert.ok(now.json.key);
+});
+
+test('notifications: the key, a device added and removed, a test message; not there without the module', async t => {
+  const seen = [];
+  const push = { key: () => 'KEY', count: () => seen.filter(s => s[0] === 'add').length, add: s => { if (!s) throw Object.assign(new Error('not an address of a push service'), { status: 400 }); seen.push(['add', s]); },
+    remove: e => { seen.push(['remove', e]); return true; }, send: async m => { seen.push(['send', m]); return { sent: 1, gone: 0, failed: 0 }; } };
+  const { ask } = await setup(t, { push });
+  assert.deepStrictEqual((await ask('push')).json, { key: 'KEY', devices: 0 });
+  assert.strictEqual((await ask('push', 'POST', {})).status, 400);
+  assert.deepStrictEqual((await ask('push', 'POST', { subscription: { endpoint: 'https://web.push.apple.com/x' } })).json, { ok: true, devices: 1 });
+  assert.deepStrictEqual((await ask('push/test', 'POST', {})).json, { sent: 1, gone: 0, failed: 0 });
+  assert.strictEqual(seen[1][1].url, './#tomorrow');
+  assert.deepStrictEqual((await ask('push', 'DELETE', { endpoint: 'https://web.push.apple.com/x' })).json, { ok: true });
+  assert.deepStrictEqual(seen[2], ['remove', 'https://web.push.apple.com/x']);
+  const none = await setup(t);
+  assert.strictEqual((await none.ask('push')).status, 404);
+});

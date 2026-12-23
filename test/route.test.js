@@ -12,13 +12,14 @@ const routes = require('../route');
 const GEOJSON = { type: 'FeatureCollection', features: [{ type: 'Feature', properties: {}, geometry: { type: 'LineString',
   coordinates: [[10, 50, 100], [10, 50.001, 150], [10, 50.002, 148], [10, 50.003, 200], [10, 50.004], [10, 50.005, 160]] } }] };
 
-function setup(t, answer = async () => GEOJSON) {
+function setup(t, answer = async () => GEOJSON, more = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'br-route-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const calls = [];
   const route = routes.create({
     dataDir: dir, userAgent: 'test-agent', spacing: 0,
-    getJSON: async (url, headers) => { calls.push({ url, headers }); return answer(calls.length); }
+    getJSON: async (url, headers) => { calls.push({ url, headers }); return answer(calls.length, url); },
+    ...more
   });
   return { dir, calls, route };
 }
@@ -141,4 +142,39 @@ test('guesses where the tags say little', () => {
   assert.strictEqual(of('highway=residential smoothness=horrible'), 'quiet rough');
   assert.strictEqual(of('highway=steps sac_scale=hiking'), 'steps paved 1');
   assert.strictEqual(of('route=ferry'), 'ferry unknown');
+});
+
+test('the BRouter on this computer is asked first, and the public one when it cannot answer', async t => {
+  const HERE = 'http://127.0.0.1:17777/brouter';
+  const wanted = [], logs = [];
+  let have = true, works = true;
+  const segments = { needed: () => ['E10_N50'], ready: () => have, want: names => { wanted.push(...names); } };
+  const { route, calls } = setup(t, async (_n, url) => {
+    if (!url.startsWith(HERE)) return GEOJSON;
+    if (!works) throw new Error('BRouter: datafile E10_N45.rd5 not found');
+    return GEOJSON;
+  }, { local: HERE, segments, log: m => logs.push(m) });
+
+  await route.plan(WAYPOINTS, 'ride');
+  assert.strictEqual(calls.length, 1);
+  assert.match(calls[0].url, /^http:\/\/127\.0\.0\.1:17777\/brouter\?lonlats=.*&profile=fastbike&alternativeidx=0&format=geojson$/);
+  assert.deepStrictEqual(calls[0].headers, {});
+  assert.strictEqual(route.asked(), 0);
+  await route.plan(WAYPOINTS, 'ride');  // kept, whoever gave it
+  assert.strictEqual(calls.length, 1);
+
+  have = false;  // the region's map is not here: fetched for the next time, the public server now
+  await route.plan(WAYPOINTS, 'run');
+  assert.deepStrictEqual(wanted, ['E10_N50']);
+  assert.match(calls[1].url, /^https:\/\/brouter\.de\/brouter\?/);
+  assert.strictEqual(calls[1].headers['User-Agent'], 'test-agent');
+  assert.strictEqual(route.asked(), 1);
+
+  have = true;
+  works = false;  // it names a file it lacks after all
+  await route.plan(WAYPOINTS, 'trail');
+  assert.deepStrictEqual(wanted, ['E10_N50', 'E10_N45']);
+  assert.strictEqual(calls.length, 4);
+  assert.strictEqual(route.asked(), 2);
+  assert.deepStrictEqual(logs, []);
 });

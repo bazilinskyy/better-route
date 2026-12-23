@@ -54,7 +54,7 @@ button[aria-pressed="true"] { background: var(--accent); border-color: var(--acc
 .note { margin: 0; color: var(--muted); font-size: 14px; }
 .note:empty { display: none; }
 .row { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; }
-input[type="date"], input[type="number"], select { min-height: 44px; min-width: 0; padding: 0 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); font-size: 16px; }
+input[type="date"], input[type="time"], input[type="number"], select { min-height: 44px; min-width: 0; padding: 0 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); font-size: 16px; }
 #start-time { flex: 1; min-width: 120px; height: 44px; }
 #start-said { min-width: 3em; font-weight: 600; }
 .choices { display: flex; flex-direction: column; gap: 4px; color: var(--muted); }
@@ -121,8 +121,9 @@ progress { width: 100%; accent-color: var(--accent); }
 #pace .zero { position: absolute; top: 0; bottom: 0; left: 50%; width: 1px; background: var(--muted); }
 #pace .off span { position: relative; }
 
-/* five tabs in one row on a phone */
-@media (max-width: 799px) { #tabs button { padding: 0 4px; } }
+/* six tabs in one row: each as wide as its word, the rest shared, and closer together on a phone */
+#tabs button { flex: auto; }
+@media (max-width: 799px) { #tabs { gap: 2px; } #tabs button { padding: 0 2px; font-size: 14px; } }
 /* the Week tab */
 #week, #week-out, #week-routes, #week-days { display: flex; flex-direction: column; gap: 6px; }
 #week-routes { margin: 0; padding: 0; border: 0; min-width: 0; }
@@ -140,6 +141,24 @@ progress { width: 100%; accent-color: var(--accent); }
 #week tbody th { max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 400; text-align: left; }
 #week td.picked { background: var(--accent); color: #fff; font-weight: 700; }
 #week td.shut { color: var(--head); font-size: 11px; }
+
+/* the Tomorrow tab */
+#tomorrow, #brief-out, #brief-picks, #brief-settings { display: flex; flex-direction: column; gap: 8px; }
+#brief-where { margin: 0; font-weight: 600; }
+#brief-picks { margin: 0; padding: 0; list-style: none; }
+#brief-picks li { display: flex; gap: 8px; align-items: flex-start; padding: 8px 12px; border: 1px solid var(--line); border-radius: 10px; font-size: 14px; }
+#brief-picks li > div { flex: 1; min-width: 0; }
+#brief-picks li.head { border: 2px solid var(--accent); font-size: 15px; }
+#brief-picks strong, #brief-picks small { display: block; }
+#brief-picks li.head strong { font-size: 17px; }
+#brief-picks small { color: var(--muted); }
+#brief-picks .warning { display: block; }
+#brief-picks .shut { display: block; color: var(--head); }
+#brief-settings { margin: 0; padding: 8px 0 0; border: 0; border-top: 1px solid var(--line); min-width: 0; }
+#brief-settings label { display: flex; gap: 8px; align-items: center; min-height: 44px; }
+#brief-settings input[type="checkbox"] { width: 20px; height: 20px; flex: none; }
+#brief-settings input[type="number"] { width: 6em; }
+#brief-settings .row label:first-child { min-width: 8em; }
 
 #offline-banner { margin: 0; padding: 4px 10px; font-size: 13px; font-weight: 600; text-align: center; background: var(--surface); border-bottom: 2px solid var(--gravel); }
 .note.old { color: var(--text); font-weight: 600; }

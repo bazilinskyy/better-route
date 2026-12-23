@@ -5,7 +5,7 @@
 // (the tests give fakes); run as a program, this file reads the config (default.config, overridden by an untracked
 // config), makes the modules and listens: auth.js (the login), cairn.js (cairn's data, read-only), route.js (routing,
 // saved routes), style.js (your speed and breaks), wx.js (weather), fresh.js (new roads), popular.js (signed routes),
-// suggest.js, gpx.js and fit.js.
+// suggest.js, brief.js (the evening-before briefing of a trip), gpx.js and fit.js.
 //
 // A route is named in a request by its key (the hash every answer with a route carries), so a phone need not send its
 // thousands of points again; the server keeps the last ones in memory and answers 409 when it no longer has it, and
@@ -29,6 +29,7 @@ const MAX_PTS = 50000;
 const CLOSURES_MS = 50e3;  // the page waits this long for closed roads; what comes later serves the next time it asks
 const BEST_DAYS = 7;
 const POIS_WAIT_MS = 50000;
+const PLAN_MS = 50000;
 const WEEK_FORECAST_MS = 30e3, WEEK_CLOSED_MS = 25e3;  // the Week tab: both at once, and the request stays short
 const MAX_POINTS = 40;  // course points in an export
 const FOOD_POINTS = 8;  // of them places to eat, at most
@@ -57,7 +58,7 @@ function webAddress(text) {
 }
 
 // auth: from auth.js; without one, only this computer is answered
-function create({ cairn, route, style, wx, fresh, suggest, pois = { near: async () => ({ places: [], partial: false }) }, auth = auths.create(), cairnUrl = '', hosts = [], closed = null, log = console.error, now = () => Date.now(), garmin = null }) {
+function create({ cairn, route, style, wx, fresh, suggest, pois = { near: async () => ({ places: [], partial: false }) }, auth = auths.create(), cairnUrl = '', hosts = [], closed = null, brief = null, log = console.error, now = () => Date.now(), garmin = null, push = null, planMs = PLAN_MS }) {
   const home = webAddress(cairnUrl);
   const when = starts.create({ wx, style, now });
   const app = express();
@@ -141,9 +142,18 @@ function create({ cairn, route, style, wx, fresh, suggest, pois = { near: async 
   }));
   // what the page shows beside the map: the link to cairn, and "Sign out" for who signed in (this computer did not)
   api.get('/config', (req, res) => res.json({ cairn_url: home, signed_in: req.signedIn === true, garmin: Boolean(garmin && garmin.enabled) }));
+  // A phone gives up on a request after about a minute and a tunnel after 100 s, and the public routing server can
+  // take longer: then say so in time. The route is still kept when it comes, so asking again is answered at once.
   api.post('/plan', wrap(async (req, res) => {
     const { waypoints, sport, alternative } = req.body || {};
-    res.json(keyed(await route.plan(waypoints, sport, { alternative })));
+    const planned = route.plan(waypoints, sport, { alternative });
+    planned.catch(() => {});  // one that fails after the answer here
+    let timer;
+    try {
+      const r = await Promise.race([planned, new Promise(done => { timer = setTimeout(done, planMs, null); })]);
+      if (!r) throw fail(504, 'The routing server took too long. Try again in a moment.');
+      res.json(keyed(r));
+    } finally { clearTimeout(timer); }
   }));
   api.get('/routes', (_req, res) => res.json(route.list()));
   api.post('/routes', wrap((req, res) => res.status(201).json(route.save({ ...req.body, id: undefined }))));
@@ -282,6 +292,23 @@ function create({ cairn, route, style, wx, fresh, suggest, pois = { near: async 
   api.get('/suggestions/:id/:n', (req, res) => { const r = suggest.result(req.params.id, Number(req.params.n)); if (r) res.json(keyed(r)); else notFound(res); });
   api.delete('/suggestions/:id', (req, res) => { if (suggest.stop(req.params.id)) res.json({ ok: true }); else res.status(404).json({ error: 'this search is over' }); });
 
+  // notifications to this phone or browser (push.js; public/notify.js turns them on): the server's key and how many
+  // devices get them, a device added or taken away, and a message to try it
+  api.use('/push', (_req, res, next) => { if (push) next(); else res.status(404).json({ error: 'not found' }); });
+  api.get('/push', (_req, res) => res.json({ key: push.key(), devices: push.count() }));
+  api.post('/push', wrap((req, res) => { push.add((req.body || {}).subscription); res.json({ ok: true, devices: push.count() }); }));
+  api.delete('/push', wrap((req, res) => { push.remove((req.body || {}).endpoint); res.json({ ok: true }); }));
+  api.post('/push/test', wrap(async (_req, res) => res.json(await push.send({
+    title: 'better-route', body: 'Notifications work: the briefing of each evening of a trip comes like this.', url: './#tomorrow', tag: 'test'
+  }))));
+
+  // the Tomorrow tab (brief.js): what was made for tomorrow or today, its settings, and making one now
+  api.use('/briefing', (_req, res, next) => { if (brief) next(); else res.status(404).json({ error: 'not found' }); });
+  api.get('/briefing', wrap(async (_req, res) => res.json(await brief.status())));
+  api.put('/briefing/settings', wrap((req, res) => res.json(brief.update(req.body))));
+  api.post('/briefing', wrap(async (req, res) => res.status(202).json(await brief.start((req.body || {}).day))));
+  api.get('/briefing/:day/:n', (req, res) => { const r = brief.idea(req.params.day, Number(req.params.n)); if (r) res.json(keyed(r)); else notFound(res); });
+
   api.use((_req, res) => res.status(404).json({ error: 'not found' }));
   api.use((e, _req, res, _next) => {
     const outside = !e.status && /^Open-Meteo|fetch failed|timeout/i.test(e.message), status = e.status || (outside ? 502 : 500);
@@ -341,7 +368,13 @@ function main() {
   }
 
   const cairn = require('./cairn').create({ dir: config.cairn_dir });
-  const route = require('./route').create({ dataDir, userAgent });
+  // a BRouter on this computer, when there is one, and the folder of its map files (route.js, segments.js)
+  const home = p => path.resolve(__dirname, String(p).replace(/^~(?=\/|$)/, os.homedir()));
+  let local = '';
+  try { local = webAddress(config.brouter_local).replace(/\/$/, ''); } catch (_) { stop('brouter_local must be an http or https address, or empty'); }
+  const segments = local && config.brouter_segments
+    ? require('./segments').create({ dir: home(config.brouter_segments), userAgent, maxGb: Number(config.brouter_segments_gb) || 20 }) : null;
+  const route = require('./route').create({ dataDir, userAgent, local, segments });
   const style = require('./style').create({ cairn, dataDir });
   const wx = require('./wx').create({ dataDir, userAgent });
   const fresh = require('./fresh').create({ cairn, dataDir });
@@ -360,7 +393,20 @@ function main() {
 
   const garmin = require('./garmin').create({ enabled: config.garmin_upload === true, uv: config.uv, tokenDir: config.garmin_token_dir, log: console.log });
 
-  create({ cairn, route, style, wx, fresh, suggest, closed, pois, auth, cairnUrl, hosts: config.hosts || [], garmin })
+  // notifications by Web Push; "push_contact" is how a push service can reach whoever runs this
+  let push;
+  try { push = require('./push').create({ dataDir, contact: config.push_contact, log: console.log }); } catch (e) { stop(`push_contact: ${e.message}`); }
+
+  // the evening-before briefing: looked at every 10 minutes and once soon after the start; told to the phone by push
+  const brief = require('./brief').create({
+    cairn, route, style, wx, suggest, closed, dataDir,
+    notify: message => push.send(message)
+  });
+  const evening = () => brief.tick().catch(e => console.error(`[brief] ${e.message}`));
+  setInterval(evening, 10 * 60e3 + 10e3).unref();
+  setTimeout(evening, 60e3).unref();
+
+  create({ cairn, route, style, wx, fresh, suggest, closed, brief, push, pois, auth, cairnUrl, hosts: config.hosts || [], garmin })
     .listen(config.port, config.host, () => {
       console.log(`[init] better-route on http://${config.host}:${config.port}/routes/ (${auth.on ? 'with a password from elsewhere' : 'no password: this computer only'})`);
       setTimeout(warm, 500);

@@ -40,22 +40,27 @@ function create({ wx, style, now = () => Date.now() }) {
     return Math.round(p[1] / 15) * 3600;
   }
 
+  // every start of a day, each 30 minutes, scored: [{ start, local, score, why }], best first; none when the day is over
+  async function startsOn(route, day, offset, at = style.timelineFor(route)) {
+    const m = midnight(day) - offset, soonest = Math.floor(now() / 1000) + SOON_S, step = STEP * 60;
+    let from = m + EARLIEST * 60;
+    const to = m + LATEST * 60;
+    if (from < soonest) from = m + Math.ceil((soonest - m) / step) * step;
+    if (from > to) return [];
+    return (await wx.bestStart(route, at, { from, to, stepMinutes: STEP })).map(b => ({ start: b.start, local: local(b.start, offset), score: b.score, why: b.why }));
+  }
+
   // the best start of each day, in the order of the days: [{ day, start, local, score, why }]; a day that is over is left out
   async function perDay(route, list, offset) {
-    const at = style.timelineFor(route), soonest = Math.floor(now() / 1000) + SOON_S, out = [];
+    const at = style.timelineFor(route), out = [];
     for (const day of list) {
-      const m = midnight(day) - offset;
-      let from = m + EARLIEST * 60;
-      const to = m + LATEST * 60, step = STEP * 60;
-      if (from < soonest) from = m + Math.ceil((soonest - m) / step) * step;
-      if (from > to) continue;
-      const [best] = await wx.bestStart(route, at, { from, to, stepMinutes: STEP });
-      if (best) out.push({ day, start: best.start, local: local(best.start, offset), score: best.score, why: best.why });
+      const [best] = await startsOn(route, day, offset, at);
+      if (best) out.push({ day, ...best });
     }
     return out;
   }
 
-  return { offsetOf, perDay };
+  return { offsetOf, startsOn, perDay };
 }
 
-module.exports = { create, epoch, days, dayOf, clock, local, isDay };
+module.exports = { create, epoch, days, dayOf, clock, local, isDay, STEP };
