@@ -170,10 +170,11 @@ function create({ cairn, route, style, wx, fresh, suggest, auth = auths.create()
   }));
 
   // a GPX file or FIT course: the famous summits it passes are its course points, and with a start time the breaks too
-  api.post('/export', wrap(async (req, res) => {
-    const { format, name: asked, local } = req.body || {}, r = routeOf(req.body);
+  // (course() makes the file, for the download here and for anything else that needs one)
+  async function course(body, format) {
+    const { name: asked, local } = body || {}, r = routeOf(body);
     if (!['gpx', 'fit'].includes(format)) throw fail(400, 'format must be gpx or fit');
-    const saved = req.body.id !== undefined ? route.get(req.body.id) : null;
+    const saved = body.id !== undefined ? route.get(body.id) : null;
     const name = (typeof asked === 'string' && asked.replace(/\s+/g, ' ').trim().slice(0, 120)) || (saved && saved.name) || 'Route';
     const timeline = local === undefined ? undefined : style.timeline(r, (await startOf(r, local)).start);
     const points = climbsOn(r, cairn.climbs()).sort((a, b) => (b.climb.links || 0) - (a.climb.links || 0)).slice(0, MAX_POINTS)
@@ -183,9 +184,12 @@ function create({ cairn, route, style, wx, fresh, suggest, auth = auths.create()
       if (i > 0 && !points.some(p => p.i === i)) points.push({ i, name: `Break ${b.minutes} min`, type: 'food' });
     }
     points.sort((a, b) => a.i - b.i);
-    const body = format === 'gpx' ? Buffer.from(gpx.write(r, { name, timeline, points })) : fit.course(r, { name, timeline, points });
+    return { name, data: format === 'gpx' ? Buffer.from(gpx.write(r, { name, timeline, points })) : fit.course(r, { name, timeline, points }) };
+  }
+  api.post('/export', wrap(async (req, res) => {
+    const format = (req.body || {}).format, { name, data } = await course(req.body, format);
     res.set({ 'Content-Type': format === 'gpx' ? 'application/gpx+xml' : 'application/vnd.ant.fit', 'Content-Disposition': `attachment; filename="${fileName(name)}.${format}"` });
-    res.send(body);
+    res.send(data);
   }));
 
   api.post('/import', wrap((req, res) => {
