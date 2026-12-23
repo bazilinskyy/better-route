@@ -1,0 +1,90 @@
+'use strict';
+// route.js without the network: a fake getJSON with a small synthetic BRouter answer; a temporary data folder.
+
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const routes = require('../route');
+
+// 0.001 degrees of latitude is about 111 m; heights go up 100 m, down 40 m, with a 2 m wiggle that must not count
+const GEOJSON = { type: 'FeatureCollection', features: [{ type: 'Feature', properties: {}, geometry: { type: 'LineString',
+  coordinates: [[10, 50, 100], [10, 50.001, 150], [10, 50.002, 148], [10, 50.003, 200], [10, 50.004], [10, 50.005, 160]] } }] };
+
+function setup(t, answer = async () => GEOJSON) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'br-route-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const calls = [];
+  const route = routes.create({
+    dataDir: dir, userAgent: 'test-agent', spacing: 0,
+    getJSON: async (url, headers) => { calls.push({ url, headers }); return answer(calls.length); }
+  });
+  return { dir, calls, route };
+}
+
+const WAYPOINTS = [[50, 10], [50.005, 10]];
+
+test('plan gives the route shape, distances and climbing', async t => {
+  const { route, calls } = setup(t);
+  const r = await route.plan(WAYPOINTS, 'trail');
+  assert.strictEqual(r.sport, 'trail');
+  assert.strictEqual(r.pts.length, 6);
+  assert.deepStrictEqual(r.pts[0], [50, 10, 100]);
+  assert.strictEqual(r.pts[4][2], 200);  // a missing height is the one before
+  assert.strictEqual(r.km.length, r.pts.length);
+  assert.strictEqual(r.km[0], 0);
+  assert.ok(Math.abs(r.km[5] - 0.556) < 0.003, `length ${r.km[5]}`);
+  assert.strictEqual(r.gain, 100);
+  assert.strictEqual(r.loss, 40);
+  assert.match(calls[0].url, /lonlats=10\.000000,50\.000000%7C10\.000000,50\.005000&profile=hiking-mountain&alternativeidx=0&format=geojson$/);
+  assert.strictEqual(calls[0].headers['User-Agent'], 'test-agent');
+});
+
+test('the second call is answered from the cache; sport and alternative are asked anew', async t => {
+  const { route, calls } = setup(t);
+  const first = await route.plan(WAYPOINTS, 'ride');
+  assert.deepStrictEqual(await route.plan(WAYPOINTS, 'ride'), first);
+  assert.strictEqual(calls.length, 1);
+  await route.plan(WAYPOINTS, 'run');
+  await route.plan(WAYPOINTS, 'ride', { alternative: 2 });
+  assert.strictEqual(calls.length, 3);
+  assert.match(calls[2].url, /profile=fastbike&alternativeidx=2/);
+});
+
+test('bad input and a failing server', async t => {
+  const { route, calls } = setup(t, async () => { throw new Error('down'); });
+  await assert.rejects(route.plan([[50, 10]], 'ride'), { status: 400 });
+  await assert.rejects(route.plan(WAYPOINTS, 'swim'), { status: 400 });
+  await assert.rejects(route.plan(WAYPOINTS, 'ride', { alternative: 4 }), { status: 400 });
+  assert.strictEqual(calls.length, 0);
+  await assert.rejects(route.plan(WAYPOINTS, 'ride'), { status: 502 });
+});
+
+test('a server that gave up is asked once more', async t => {
+  const { route, calls } = setup(t, async n => { if (n === 1) throw new Error('killed by thread-priority-watchdog'); return GEOJSON; });
+  await route.plan(WAYPOINTS, 'ride');
+  assert.strictEqual(calls.length, 2);
+});
+
+test('save, list, get, change and remove', async t => {
+  const { route } = setup(t);
+  assert.deepStrictEqual(route.list(), []);
+  const planned = await route.plan(WAYPOINTS, 'run');
+  const saved = route.save({ name: ' Test loop ', sport: 'run', waypoints: WAYPOINTS, pts: planned.pts });
+  assert.strictEqual(saved.name, 'Test loop');
+  assert.deepStrictEqual(saved.km, planned.km);
+  assert.strictEqual(saved.gain, 100);
+  assert.deepStrictEqual(route.get(saved.id), saved);
+  assert.deepStrictEqual(route.list().map(r => [r.id, r.name, r.gain]), [[saved.id, 'Test loop', 100]]);
+  const changed = route.save({ id: saved.id, name: 'Other' });
+  assert.strictEqual(changed.created, saved.created);
+  assert.deepStrictEqual(changed.pts, saved.pts);
+  assert.strictEqual(route.get(saved.id).name, 'Other');
+  assert.throws(() => route.save({ name: '', sport: 'run', pts: planned.pts }), { status: 400 });
+  assert.throws(() => route.save({ id: 'nothing', name: 'x' }), { status: 404 });
+  assert.strictEqual(route.get('../../etc/passwd'), null);
+  assert.strictEqual(route.remove(saved.id), true);
+  assert.strictEqual(route.remove(saved.id), false);
+  assert.deepStrictEqual(route.list(), []);
+});

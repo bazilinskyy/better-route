@@ -1,0 +1,244 @@
+'use strict';
+// better-route: a route planner for cycling, running and trail running. Express on this computer only (config "host",
+// "port"), with the pages and the API all under /routes/, so cairn can pass that path on unchanged behind its login;
+// the page therefore uses relative addresses only. create() builds the app from its modules (the tests give fakes);
+// run as a program, this file reads the config (default.config, overridden by an untracked config), makes the modules
+// and listens: cairn.js (cairn's data, read-only), route.js (routing, saved routes), style.js (your speed and breaks),
+// wx.js (weather), fresh.js (new roads), popular.js (signed routes), suggest.js, gpx.js and fit.js.
+//
+// A route is named in a request by its key (the hash every answer with a route carries), so a phone need not send its
+// thousands of points again; the server keeps the last ones in memory and answers 409 when it no longer has it, and
+// the page then sends the route itself: { key } or { route: { sport, pts } } or { id } of a saved one.
+
+const express = require('express');
+const crypto = require('crypto');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { PROFILES, distances, climbing } = require('./route');
+const starts = require('./starts');
+const gpx = require('./gpx');
+const fit = require('./fit');
+const { climbsOn } = require('./suggest');
+
+const ROUTES_KEPT = 40;
+const MAX_PTS = 50000;
+const BEST_DAYS = 7;
+const MAX_POINTS = 40;  // course points in an export
+
+const fail = (status, message) => Object.assign(new Error(message), { status });
+
+// What the page may load and run. Cairn sends this on beside its own rules: the page shares cairn's address, so a
+// script smuggled into it could use cairn's API; only our own files and this one Leaflet run.
+const LEAFLET = 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/';
+const CSP = ["default-src 'none'", `script-src 'self' ${LEAFLET}`, `style-src 'self' ${LEAFLET}`, "connect-src 'self'",
+  `img-src 'self' data: ${LEAFLET} https://tile.openstreetmap.org https://*.tile.opentopomap.org https://tile.waymarkedtrails.org https://gps.tile.openstreetmap.org`,
+  "form-action 'none'", "base-uri 'none'", "frame-ancestors 'none'"].join('; ');
+
+// a name as a file name any system takes, in plain letters
+const fileName = name => String(name || '').normalize('NFKD').replace(/[̀-ͯ]/g, '').replace(/[^A-Za-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'route';
+
+function create({ cairn, route, style, wx, fresh, suggest, hosts = [], log = console.error, now = () => Date.now() }) {
+  const when = starts.create({ wx, style, now });
+  const app = express();
+  app.disable('x-powered-by');
+
+  // Only requests for this computer's own names (config "hosts" adds more): a site whose name was pointed at 127.0.0.1
+  // must not read the routes (DNS rebinding)
+  const HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', ...hosts].map(h => String(h).toLowerCase()));
+  app.use((req, res, next) => {
+    const host = String(req.headers.host || '').toLowerCase().replace(/:\d+$/, '');
+    if (!HOSTS.has(host)) return res.status(403).send('Unknown host name (add it to "hosts" in config)');
+    res.set({ 'Content-Security-Policy': CSP, 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'strict-origin-when-cross-origin' });
+    next();
+  });
+
+  // --- routes by their key ---
+
+  const kept = new Map();  // key -> route, the least recently used first
+  function remember(r) {
+    const key = crypto.createHash('sha1').update(r.sport).update(JSON.stringify(r.pts)).digest('hex').slice(0, 20);
+    kept.delete(key);
+    kept.set(key, { sport: r.sport, pts: r.pts, km: r.km, gain: r.gain, loss: r.loss });
+    if (kept.size > ROUTES_KEPT) kept.delete(kept.keys().next().value);
+    return key;
+  }
+  const keyed = r => ({ ...r, key: remember(r) });
+
+  function made(sport, points) {
+    if (!Object.hasOwn(PROFILES, sport)) throw fail(400, `sport must be one of ${Object.keys(PROFILES).join(', ')}`);
+    const ok = p => Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1]) && Math.abs(p[0]) <= 90 && Math.abs(p[1]) <= 180;
+    if (!Array.isArray(points) || points.length < 2 || !points.every(ok)) throw fail(400, 'pts must be at least 2 points');
+    if (points.length > MAX_PTS) throw fail(400, `a route may have at most ${MAX_PTS} points`);
+    const pts = points.map(p => [p[0], p[1], Number.isFinite(p[2]) ? p[2] : null]);
+    return { sport, pts, km: distances(pts), ...climbing(pts) };
+  }
+
+  function routeOf(body) {
+    const { key, id, route: given } = body || {};
+    if (given) { const r = made(given.sport, given.pts); return { ...r, key: remember(r) }; }
+    if (id !== undefined) {
+      const r = route.get(id);
+      if (!r) throw fail(404, 'no such route');
+      return keyed(r);
+    }
+    if (typeof key !== 'string') throw fail(400, 'which route? (key, id or route)');
+    const r = kept.get(key);
+    if (!r) throw fail(409, 'send the route');
+    kept.delete(key);
+    kept.set(key, r);
+    return { ...r, key };
+  }
+
+  async function startOf(r, text) {
+    const offset = await when.offsetOf(r), start = starts.epoch(text, offset);
+    if (start === null) throw fail(400, 'local must be a time as 2026-07-14T08:30');
+    return { offset, start };
+  }
+
+  // --- the API ---
+
+  const router = express.Router();
+  router.use(express.json({ limit: '10mb' }));  // only application/json is read: another site's form cannot post here
+
+  const api = express.Router();
+  const wrap = fn => async (req, res, next) => { try { await fn(req, res); } catch (e) { next(e); } };
+  const notFound = res => res.status(404).json({ error: 'no such route' });
+
+  api.use((_req, res, next) => { res.set('Cache-Control', 'no-store'); next(); });
+  api.get('/health', (_req, res) => res.json({
+    ok: true, cairn: { activities: cairn.activities().length, tracks: cairn.trackIds().length, climbs: cairn.climbs().length }
+  }));
+  api.post('/plan', wrap(async (req, res) => {
+    const { waypoints, sport, alternative } = req.body || {};
+    res.json(keyed(await route.plan(waypoints, sport, { alternative })));
+  }));
+  api.get('/routes', (_req, res) => res.json(route.list()));
+  api.post('/routes', wrap((req, res) => res.status(201).json(route.save({ ...req.body, id: undefined }))));
+  api.get('/routes/:id', (req, res) => { const r = route.get(req.params.id); if (r) res.json(keyed(r)); else notFound(res); });
+  api.put('/routes/:id', wrap((req, res) => res.json(route.save({ ...req.body, id: req.params.id }))));
+  api.delete('/routes/:id', (req, res) => { if (route.remove(req.params.id)) res.json({ ok: true }); else notFound(res); });
+  api.get('/climbs', (_req, res) => res.json(cairn.climbs().map(({ id, name, country, lat, lon, ele, links }) => ({ id, name, country, lat, lon, ele, links }))));
+  api.get('/places', (_req, res) => res.json(cairn.places()));
+  api.get('/style/:sport', wrap((req, res) => res.json(style.describe(req.params.sport))));
+
+  // the weather on a route from a start time (local: where the route starts), your times and breaks on it
+  api.post('/weather', wrap(async (req, res) => {
+    const r = routeOf(req.body), { offset, start } = await startOf(r, req.body.local), timeline = style.timeline(r, start);
+    const samples = await wx.along(r, timeline), end = timeline.t[timeline.t.length - 1];
+    res.json({
+      key: r.key, offset, start, end, local: starts.local(start, offset), arrival: starts.local(end, offset), duration: style.duration(r),
+      timeline: { breaks: timeline.breaks }, wx: samples, summary: wx.summary(samples)
+    });
+  }));
+
+  // the best start of each of the coming days
+  api.post('/best', wrap(async (req, res) => {
+    const r = routeOf(req.body), offset = await when.offsetOf(r), n = req.body.days ?? 3;
+    if (!Number.isInteger(n) || n < 1 || n > BEST_DAYS) throw fail(400, `days must be 1 to ${BEST_DAYS}`);
+    const from = req.body.from ?? starts.dayOf(now() / 1000, offset);
+    if (!starts.isDay(from)) throw fail(400, 'from must be a day (YYYY-MM-DD)');
+    const until = new Date(Date.parse(`${from}T00:00:00Z`) + (n - 1) * 864e5).toISOString().slice(0, 10);
+    res.json({ key: r.key, offset, days: await when.perDay(r, starts.days(from, until), offset) });
+  }));
+
+  api.post('/novelty', wrap((req, res) => {
+    const r = routeOf(req.body), { share, newKm, totalKm, stretches } = fresh.novelty(r);
+    res.json({ key: r.key, share, newKm, totalKm, stretches });
+  }));
+
+  // a GPX file or FIT course: the famous summits it passes are its course points, and with a start time the breaks too
+  api.post('/export', wrap(async (req, res) => {
+    const { format, name: asked, local } = req.body || {}, r = routeOf(req.body);
+    if (!['gpx', 'fit'].includes(format)) throw fail(400, 'format must be gpx or fit');
+    const saved = req.body.id !== undefined ? route.get(req.body.id) : null;
+    const name = (typeof asked === 'string' && asked.replace(/\s+/g, ' ').trim().slice(0, 120)) || (saved && saved.name) || 'Route';
+    const timeline = local === undefined ? undefined : style.timeline(r, (await startOf(r, local)).start);
+    const points = climbsOn(r, cairn.climbs()).sort((a, b) => (b.climb.links || 0) - (a.climb.links || 0)).slice(0, MAX_POINTS)
+      .map(({ i, climb }) => ({ i, name: climb.name, type: 'summit' }));
+    for (const b of (timeline ? timeline.breaks : []).filter(b => b.minutes >= 5)) {
+      const i = r.km.findIndex(k => k >= b.km);
+      if (i > 0 && !points.some(p => p.i === i)) points.push({ i, name: `Break ${b.minutes} min`, type: 'food' });
+    }
+    points.sort((a, b) => a.i - b.i);
+    const body = format === 'gpx' ? Buffer.from(gpx.write(r, { name, timeline, points })) : fit.course(r, { name, timeline, points });
+    res.set({ 'Content-Type': format === 'gpx' ? 'application/gpx+xml' : 'application/vnd.ant.fit', 'Content-Disposition': `attachment; filename="${fileName(name)}.${format}"` });
+    res.send(body);
+  }));
+
+  api.post('/import', wrap((req, res) => {
+    const { text, sport } = req.body || {};
+    if (typeof text !== 'string' || !text) throw fail(400, 'text must be the contents of a GPX file');
+    let read;
+    try { read = gpx.read(text); } catch (e) { throw fail(400, e.message); }
+    const r = made(sport === undefined ? read.sport : sport, read.pts);
+    res.json({ ...keyed(r), name: read.name.slice(0, 120), waypoints: [] });
+  }));
+
+  api.post('/suggestions', wrap((req, res) => res.status(202).json(suggest.start(req.body))));
+  api.get('/suggestions/:id', (req, res) => { const j = suggest.view(req.params.id); if (j) res.json(j); else res.status(404).json({ error: 'this search is over' }); });
+  api.get('/suggestions/:id/:n', (req, res) => { const r = suggest.result(req.params.id, Number(req.params.n)); if (r) res.json(keyed(r)); else notFound(res); });
+  api.delete('/suggestions/:id', (req, res) => { if (suggest.stop(req.params.id)) res.json({ ok: true }); else res.status(404).json({ error: 'this search is over' }); });
+
+  api.use((_req, res) => res.status(404).json({ error: 'not found' }));
+  api.use((e, _req, res, _next) => {
+    const outside = !e.status && /^Open-Meteo|fetch failed|timeout/i.test(e.message), status = e.status || (outside ? 502 : 500);
+    if (status >= 500) log(`[api] ${e.message}`);
+    res.status(status).json({ error: outside ? 'the forecast could not be read, try again in a minute' : status === 500 ? 'something went wrong' : e.message });
+  });
+
+  router.use('/api', api);
+  router.use(express.static(path.join(__dirname, 'public')));
+
+  app.get('/', (_req, res) => res.redirect('/routes/'));
+  app.use((req, res, next) => (req.path === '/routes' ? res.redirect('/routes/') : next()));  // relative addresses need the slash
+  app.use('/routes', router);
+  app.use((e, _req, res, _next) => res.status(e.status || 500).json({ error: e.status === 413 ? 'too large' : 'bad request' }));
+  return app;
+}
+
+module.exports = { create, fileName };
+
+// --- run as a program ---
+
+function loadJSON(name, required) {
+  let raw;
+  try {
+    raw = fs.readFileSync(path.join(__dirname, name), 'utf8');
+  } catch (_) {
+    if (!required) return {};
+    console.error(`[error] ${name} not found`);
+    process.exit(1);
+  }
+  try {
+    return JSON.parse(raw);
+  } catch (e) {
+    console.error(`[error] ${name} is not valid JSON: ${e.message}`);
+    process.exit(1);
+  }
+}
+
+function main() {
+  const config = { ...loadJSON('default.config', true), ...loadJSON('config') };
+  const dataDir = path.resolve(__dirname, config.data_dir.replace(/^~(?=\/|$)/, os.homedir())), userAgent = config.user_agent;
+  const cairn = require('./cairn').create({ dir: config.cairn_dir });
+  const route = require('./route').create({ dataDir, userAgent });
+  const style = require('./style').create({ cairn, dataDir });
+  const wx = require('./wx').create({ dataDir, userAgent });
+  const fresh = require('./fresh').create({ cairn, dataDir });
+  const popular = require('./popular').create({ dataDir, userAgent });
+  const suggest = require('./suggest').create({ route, style, wx, fresh, cairn, popular });
+
+  // your style and the ridden roads are worked out here, not while the page waits: now, and when cairn has new activities
+  const warm = () => { for (const work of [style.fit, fresh.build]) try { work(); } catch (e) { console.error(`[init] ${e.message}`); } };
+  setInterval(warm, 10 * 60e3).unref();
+
+  create({ cairn, route, style, wx, fresh, suggest, hosts: config.hosts || [] })
+    .listen(config.port, config.host, () => {
+      console.log(`[init] better-route on http://${config.host}:${config.port}/routes/`);
+      setTimeout(warm, 500);
+    })
+    .on('error', e => { console.error(`[error] ${e.message}`); process.exit(1); });
+}
+
+if (require.main === module) main();

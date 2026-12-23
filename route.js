@@ -1,0 +1,169 @@
+'use strict';
+// Routes. plan() routes through waypoints with the public BRouter server (https://brouter.de/brouter, GeoJSON with
+// heights): one profile per sport, at most about one request a second with an identifying User-Agent, and every answer
+// kept in <dataDir>/cache/brouter/ (named by a hash of the request), so the same route is asked for only once.
+// Saved routes are one JSON file each in <dataDir>/routes/. A route is { sport, pts: [[lat, lon, ele], ...],
+// km: [distance at each point], gain, loss }.
+
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const BROUTER = 'https://brouter.de/brouter';
+const PROFILES = { ride: 'fastbike', run: 'hiking-beta', trail: 'hiking-mountain' };
+const SPACING_MS = 1100;
+const MAX_WAYPOINTS = 60;
+const NOISE_M = 5;  // a change of height smaller than this is not counted as climbing or descending
+
+// an error the caller caused (400) or one of the routing server (502)
+const fail = (status, message) => Object.assign(new Error(message), { status });
+
+// metres between two [lat, lon]
+function metres(a, b) {
+  const r = Math.PI / 180, dLat = (b[0] - a[0]) * r, dLon = (b[1] - a[1]) * r;
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(a[0] * r) * Math.cos(b[0] * r) * Math.sin(dLon / 2) ** 2;
+  return 12742000 * Math.asin(Math.sqrt(h));
+}
+
+const round = (v, d) => Math.round(v * 10 ** d) / 10 ** d;
+
+// the distance (km) at each point
+function distances(pts) {
+  const km = [0];
+  let m = 0;
+  for (let i = 1; i < pts.length; i++) {
+    m += metres(pts[i - 1], pts[i]);
+    km.push(round(m / 1000, 3));
+  }
+  return km;
+}
+
+// total metres up and down, small wiggles of the height left out
+function climbing(pts) {
+  let gain = 0, loss = 0, ref = null;
+  for (const [, , e] of pts) {
+    if (e == null) continue;
+    if (ref === null) ref = e;
+    else if (e - ref >= NOISE_M) { gain += e - ref; ref = e; }
+    else if (ref - e >= NOISE_M) { loss += ref - e; ref = e; }
+  }
+  return { gain: Math.round(gain), loss: Math.round(loss) };
+}
+
+const isPoint = p => Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1]) && Math.abs(p[0]) <= 90 && Math.abs(p[1]) <= 180;
+
+// GeoJSON from BRouter -> [[lat, lon, ele]], a missing height taken from the point before (or the first known one)
+function fromGeoJSON(d) {
+  const coords = d && d.features && d.features[0] && d.features[0].geometry && d.features[0].geometry.coordinates;
+  if (!Array.isArray(coords) || coords.length < 2) throw fail(502, 'BRouter found no route');
+  let ele = (coords.find(c => Number.isFinite(c[2])) || [])[2] ?? null;
+  return coords.map(c => {
+    if (Number.isFinite(c[2])) ele = c[2];
+    return [round(c[1], 6), round(c[0], 6), ele === null ? null : round(ele, 1)];
+  });
+}
+
+async function fetchJSON(url, headers) {
+  const res = await fetch(url, { headers, signal: AbortSignal.timeout(90000) });
+  const text = await res.text();
+  if (res.ok) {
+    try { return JSON.parse(text); } catch (_) { /* BRouter says what is wrong in plain text */ }
+  }
+  throw fail(502, `BRouter: ${text.trim().split('\n')[0].slice(0, 200) || 'HTTP ' + res.status}`);
+}
+
+// getJSON(url, headers) -> parsed JSON (throws on failure); the default uses fetch
+function create({ getJSON = fetchJSON, dataDir, userAgent, spacing = SPACING_MS }) {
+  const cacheDir = path.join(dataDir, 'cache', 'brouter'), routeDir = path.join(dataDir, 'routes');
+  let queue = Promise.resolve(), last = 0;
+
+  // one request at a time, spaced
+  function throttled(url) {
+    const run = async () => {
+      const wait = last + spacing - Date.now();
+      if (wait > 0) await new Promise(r => setTimeout(r, wait));
+      try { return await getJSON(url, { 'User-Agent': userAgent }); } finally { last = Date.now(); }
+    };
+    const result = queue.then(run, run);
+    queue = result.catch(() => {});
+    return result;
+  }
+
+  const readJSON = file => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (_) { return null; } };
+  function writeJSON(file, value) {  // whole or not at all
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(value));
+    fs.renameSync(tmp, file);
+  }
+
+  async function plan(waypoints, sport, opts = {}) {
+    if (!Object.hasOwn(PROFILES, sport)) throw fail(400, `sport must be one of ${Object.keys(PROFILES).join(', ')}`);
+    if (!Array.isArray(waypoints) || waypoints.length < 2 || waypoints.length > MAX_WAYPOINTS || !waypoints.every(isPoint)) {
+      throw fail(400, `waypoints must be 2 to ${MAX_WAYPOINTS} [lat, lon] pairs`);
+    }
+    const alternative = opts.alternative ?? 0;
+    if (![0, 1, 2, 3].includes(alternative)) throw fail(400, 'alternative must be 0 to 3');
+    const lonlats = waypoints.map(p => `${p[1].toFixed(6)},${p[0].toFixed(6)}`).join('%7C');
+    const url = `${BROUTER}?lonlats=${lonlats}&profile=${PROFILES[sport]}&alternativeidx=${alternative}&format=geojson`;
+    const file = path.join(cacheDir, crypto.createHash('sha1').update(url).digest('hex') + '.json');
+    let pts = readJSON(file);
+    if (!pts) {
+      let answer;
+      try {
+        answer = await throttled(url);
+      } catch (e) {
+        if (!/watchdog/.test(e.message)) throw e.status ? e : fail(502, `BRouter: ${e.message}`);
+        answer = await throttled(url);  // the server was busy and gave up: once more
+      }
+      pts = fromGeoJSON(answer);
+      writeJSON(file, pts);
+    }
+    return { sport, pts, km: distances(pts), ...climbing(pts) };
+  }
+
+  // --- saved routes ---
+
+  const fileOf = id => (/^[a-z0-9-]{1,40}$/.test(String(id)) ? path.join(routeDir, `${id}.json`) : null);
+  const get = id => (fileOf(id) ? readJSON(fileOf(id)) : null);
+
+  function list() {  // newest first, without the points
+    let names = [];
+    try { names = fs.readdirSync(routeDir).filter(f => f.endsWith('.json')); } catch (_) {}
+    return names.map(f => readJSON(path.join(routeDir, f))).filter(Boolean)
+      .map(r => ({ id: r.id, name: r.name, sport: r.sport, length: r.km[r.km.length - 1], gain: r.gain, created: r.created }))
+      .sort((a, b) => b.created.localeCompare(a.created));
+  }
+
+  // save({ name, sport, pts, waypoints }) makes a new route; with the id of a saved one, changes what is given.
+  // km, gain and loss are worked out from pts (waypoints may be empty: a route from a file)
+  function save(input = {}) {
+    const old = input.id === undefined ? null : get(input.id);
+    if (input.id !== undefined && !old) throw fail(404, 'no such route');
+    const r = { ...old, ...Object.fromEntries(['name', 'sport', 'waypoints', 'pts'].filter(k => input[k] !== undefined).map(k => [k, input[k]])) };
+    const name = typeof r.name === 'string' ? r.name.trim().slice(0, 120) : '';
+    if (!name) throw fail(400, 'a route needs a name');
+    if (!Object.hasOwn(PROFILES, r.sport)) throw fail(400, 'unknown sport');
+    if (!Array.isArray(r.pts) || r.pts.length < 2 || !r.pts.every(isPoint)) throw fail(400, 'pts must be at least 2 points');
+    const waypoints = r.waypoints ?? [];
+    if (!Array.isArray(waypoints) || !waypoints.every(isPoint)) throw fail(400, 'waypoints must be [lat, lon] pairs');
+    const pts = r.pts.map(p => [p[0], p[1], Number.isFinite(p[2]) ? p[2] : null]);
+    const saved = {
+      id: old ? old.id : `${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
+      name, sport: r.sport, waypoints, pts, km: distances(pts), ...climbing(pts),
+      created: old ? old.created : new Date().toISOString()
+    };
+    writeJSON(fileOf(saved.id), saved);
+    return saved;
+  }
+
+  function remove(id) {
+    if (!get(id)) return false;
+    fs.unlinkSync(fileOf(id));
+    return true;
+  }
+
+  return { plan, list, get, save, remove };
+}
+
+module.exports = { create, PROFILES, distances, climbing };

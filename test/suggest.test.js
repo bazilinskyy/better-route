@@ -1,0 +1,204 @@
+'use strict';
+// suggest.js, starts.js and popular.js without the network or anyone's data: a fake BRouter that joins the points with
+// straight lines, weather that is wet to the east, and a few invented climbs.
+
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const suggests = require('../suggest');
+const starts = require('../starts');
+const populars = require('../popular');
+const { distances } = require('../route');
+
+const START = [45, 6], NOW = Date.parse('2026-07-14T00:00:00Z');
+const CLIMBS = [
+  { id: 'Q1', name: 'Col de Test', lat: 45, lon: 5.8, ele: 2000, links: 30 },
+  { id: 'Q2', name: 'Wet Pass', lat: 45, lon: 6.2, ele: 2000, links: 30 },
+  { id: 'Q3', name: 'Little Hill', lat: 45.1, lon: 6, ele: 900, links: 2 },
+  { id: 'Q4', name: 'Far Away', lat: 50, lon: 6, ele: 900, links: 90 }
+];
+const ASK = { sport: 'ride', start: START, km: 45, from: '2026-07-14', until: '2026-07-15' };
+
+function straight(waypoints, sport) {
+  const pts = [];
+  for (let i = 1; i < waypoints.length; i++) {
+    const [a, b] = [waypoints[i - 1], waypoints[i]];
+    for (let j = i > 1 ? 1 : 0; j <= 40; j++) pts.push([a[0] + (b[0] - a[0]) * j / 40, a[1] + (b[1] - a[1]) * j / 40, 500 + 500 * Math.sin(Math.PI * j / 40)]);
+  }
+  return { sport, pts, km: distances(pts), gain: 500, loss: 500 };
+}
+
+function setup(more = {}) {
+  const calls = [];
+  const deps = {
+    pause: 0, now: () => NOW, log: () => {},
+    route: { plan: async (waypoints, sport, opts) => { calls.push({ waypoints, sport, opts }); return more.plan ? more.plan(waypoints, sport, opts, calls.length) : straight(waypoints, sport); } },
+    style: {
+      timelineFor: r => start => ({ t: r.km.map(k => start + k * 180), breaks: [] }),
+      timeline: (r, start) => ({ t: r.km.map(k => start + k * 180), breaks: [] }),
+      duration: r => ({ moving: r.km[r.km.length - 1] * 180, elapsed: r.km[r.km.length - 1] * 180 })
+    },
+    wx: {
+      along: async (r, timeline) => {
+        const wet = Math.max(...r.pts.map(p => p[1])) > 6.05;
+        return r.pts.map((p, i) => ({ i, km: r.km[i], t: timeline.t[i], temp: 15, rain: wet && i > 5 ? 3 : 0, prob: 0, head: i < r.pts.length / 2 ? 20 : -20, cross: 0, sky: 'cloud', day: true, offset: 7200 }));
+      },
+      bestStart: async (r, at, { from }) => [{ start: from, score: Math.max(...r.pts.map(p => p[1])) > 6.05 ? 0.2 : 0.9, why: ['dry and calm'] }]
+    },
+    fresh: { novelty: () => ({ share: 0.92 }), has: () => false },
+    cairn: { climbs: () => CLIMBS, ascents: () => ({}), activities: () => [], ground: null },
+    ...more.deps
+  };
+  return { suggest: suggests.create(deps), calls };
+}
+
+async function finished(suggest, ask) {
+  const { id } = suggest.start(ask);
+  await suggest.wait(id);
+  return suggest.view(id);
+}
+
+test('a loop: climbs and directions, dry before wet, with reasons', async () => {
+  const { suggest, calls } = setup();
+  const job = await finished(suggest, ASK);
+  assert.strictEqual(job.state, 'done');
+  assert.ok(calls.length <= suggests.MAX_REQUESTS && calls.length >= 5, `${calls.length} requests`);
+  for (const { waypoints } of calls) { assert.deepStrictEqual(waypoints[0], START); assert.deepStrictEqual(waypoints[waypoints.length - 1], START); }
+  assert.ok(calls.some(c => c.waypoints.some(p => p[1] === 5.8)), 'a climb is a candidate');
+  assert.ok(calls.some(c => c.waypoints.length === 4 && !c.waypoints.slice(1, 3).some(p => CLIMBS.some(x => x.lon === p[1]))), 'a direction is one');
+  assert.ok(!calls.some(c => c.waypoints.some(p => p[0] === 50)), 'a climb out of reach is not');
+  const dry = job.results.findIndex(r => r.name === 'Col de Test'), wet = job.results.findIndex(r => r.name === 'Wet Pass');
+  assert.ok(dry >= 0 && (wet < 0 || dry < wet), 'the dry one ranks first');
+  const { score, local } = job.results[dry];
+  assert.ok(score.total > 0 && score.total <= 1);
+  assert.strictEqual(score.weather, 0.9);
+  assert.strictEqual(score.novelty, 0.92);
+  assert.strictEqual(score.popularity, null);
+  assert.ok(score.why.includes('Col de Test, 2,000 m, famous'));
+  assert.ok(score.why.includes('92% new road'));
+  assert.ok(score.why.includes('dry all the way if you start on Tue 14 Jul at 06:00'), score.why.join('; '));
+  assert.ok(score.why.includes('headwind on the way out, tailwind home'));
+  assert.strictEqual(local, '2026-07-14T06:00');  // at the place: two hours ahead of UTC
+  const whole = suggest.result(job.id, job.results[dry].n);
+  assert.strictEqual(whole.pts.length, whole.km.length);
+  assert.strictEqual(job.results[dry].pts, undefined);
+  assert.strictEqual(suggest.result(job.id, 99), null);
+});
+
+test('high up in the cold months: warned of and ranked lower, the same roads in summer are not', async () => {
+  const high = { plan: (w, sport) => { const r = straight(w, sport); r.pts.forEach(p => { p[2] += 1800; }); return r; } };
+  const warned = j => j.results.some(r => r.score.why.some(x => /closed roads/.test(x)));
+  const summer = await finished(setup(high).suggest, ASK), winter = await finished(setup(high).suggest, { ...ASK, from: '2026-12-24', until: '2026-12-24' });
+  assert.ok(!warned(summer) && warned(winter));
+  assert.ok(winter.results[0].score.total < summer.results[0].score.total);
+});
+
+test('to a destination: the direct way, its alternatives and climbs near it', async () => {
+  const to = [45, 5.6], { suggest, calls } = setup();
+  const job = await finished(suggest, { sport: 'ride', start: START, to, from: '2026-07-14' });
+  assert.strictEqual(job.state, 'done');
+  assert.deepStrictEqual(calls[0].waypoints, [START, to]);
+  assert.deepStrictEqual([...new Set(calls.map(c => c.opts.alternative))].sort(), [0, 1, 2]);
+  assert.ok(calls.some(c => c.waypoints.length > 2));
+  assert.ok(calls.every(c => c.waypoints[c.waypoints.length - 1] === to || c.waypoints[c.waypoints.length - 1][1] === 5.6));
+  assert.ok(job.results.length >= 1);
+});
+
+test('a failing request drops its candidate, failing popularity and weather only their part', async () => {
+  const { suggest, calls } = setup({
+    plan: (w, sport, _o, n) => { if (n % 2) throw new Error('target island'); return straight(w, sport); },
+    deps: { popular: { network: async () => { throw new Error('busy'); }, share: () => { throw new Error('busy'); } },
+      wx: { along: async () => { throw new Error('down'); }, bestStart: async () => { throw new Error('down'); } } }
+  });
+  const job = await finished(suggest, ASK);
+  assert.strictEqual(job.state, 'done');
+  assert.ok(job.results.length > 0 && job.results.length < calls.length);
+  assert.strictEqual(job.results[0].score.weather, null);
+  assert.strictEqual(job.results[0].score.popularity, null);
+  assert.ok(job.results[0].score.total > 0);
+  assert.ok(job.results[0].score.why.includes('the forecast could not be read'));
+
+  const none = await finished(setup({ plan: () => { throw new Error('no track found'); } }).suggest, ASK);
+  assert.strictEqual(none.state, 'failed');
+  assert.match(none.error, /no track found/);
+});
+
+test('progress is told and a job can be stopped, by hand or by the next one', async () => {
+  let go;
+  const { suggest, calls } = setup({ plan: (w, sport, _o, n) => (n < 2 ? straight(w, sport) : new Promise(done => { go = () => done(straight(w, sport)); })) });
+  const { id } = suggest.start(ASK);
+  while (calls.length < 2) await new Promise(setImmediate);
+  const during = suggest.view(id);
+  assert.strictEqual(during.state, 'running');
+  assert.strictEqual(during.requests, 2);
+  assert.match(during.step, /^Routing: /);
+  assert.strictEqual(during.results.length, 1);
+  assert.strictEqual(suggest.stop(id), true);
+  assert.strictEqual(suggest.view(id).state, 'stopped');
+  go();
+  await suggest.wait(id);
+  assert.strictEqual(calls.length, 2);
+  assert.strictEqual(suggest.view(id).results.length, 1);  // what it had stays
+
+  const a = suggest.start(ASK), b = suggest.start(ASK);
+  assert.strictEqual(suggest.view(a.id).state, 'stopped');
+  suggest.stop(b.id);
+  assert.strictEqual(suggest.stop('none'), false);
+  assert.strictEqual(suggest.view('none'), null);
+});
+
+test('a spur to a corner of a loop is cut off, a loop without one stays as it is', () => {
+  const line = (a, b, n) => Array.from({ length: n }, (_, i) => [a[0] + (b[0] - a[0]) * i / n, a[1] + (b[1] - a[1]) * i / n, 100]);
+  const A = [45, 6], B = [45, 6.05], dead = [45, 6.08], C = [45.05, 6.05];
+  const make = corners => { const pts = [...corners.slice(1).flatMap((c, i) => line(corners[i], c, 30)), [...corners[corners.length - 1], 100]]; return { sport: 'ride', pts, km: distances(pts), gain: 0, loss: 0 }; };
+  const cut = suggests.cutSpurs(make([A, B, dead, B, C, A]), [dead, C]);
+  assert.ok(Math.max(...cut.route.pts.map(p => p[1])) < 6.052);
+  assert.ok(Math.abs(cut.via[0][1] - 6.05) < 0.002);
+  assert.deepStrictEqual(cut.via[1], C);
+  assert.strictEqual(cut.route.km.length, cut.route.pts.length);
+  const whole = make([A, B, C, A]);
+  assert.strictEqual(suggests.cutSpurs(whole, [B, C]).route, whole);
+});
+
+test('what is asked is checked', () => {
+  const { suggest } = setup();
+  for (const wrong of [undefined, { ...ASK, sport: 'swim' }, { ...ASK, start: [1] }, { ...ASK, km: 9999 }, { ...ASK, km: '45' }, { ...ASK, km: undefined },
+    { ...ASK, from: 'today' }, { ...ASK, until: '2026-07-01' }, { ...ASK, to: START }, { ...ASK, to: [10, 10] }]) {
+    assert.throws(() => suggest.start(wrong), e => e.status === 400);
+  }
+});
+
+test('starts: local times, days, and none in the past', async () => {
+  assert.strictEqual(starts.epoch('2026-07-14T08:30', 7200), Date.parse('2026-07-14T06:30:00Z') / 1000);
+  assert.strictEqual(starts.epoch('2026-07-14T25:00', 0), null);
+  assert.deepStrictEqual(starts.days('2026-02-27', '2026-03-01'), ['2026-02-27', '2026-02-28', '2026-03-01']);
+  const windows = [];
+  const s = starts.create({ now: () => Date.parse('2026-07-14T10:05:00Z'), style: { timelineFor: () => () => null },
+    wx: { bestStart: async (_r, _t, w) => { windows.push(w); return [{ start: w.from, score: 1, why: [] }]; }, along: async () => { throw new Error('down'); } } });
+  const list = await s.perDay({}, ['2026-07-13', '2026-07-14', '2026-07-15'], 7200);
+  assert.deepStrictEqual(list.map(d => d.local), ['2026-07-14T12:30', '2026-07-15T06:00']);
+  assert.strictEqual(windows.length, 2);
+  assert.strictEqual(await s.offsetOf({ sport: 'ride', pts: [[0, 31, 0]] }), 7200);  // by the longitude
+});
+
+test('popular: the share on signed routes, asked for once, and nothing when the source fails', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'br-popular-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const geometry = [];
+  for (let i = 0; i <= 20; i++) geometry.push({ lat: 45, lon: 6 + i * 0.005 });
+  let asked = 0;
+  const make = getJSON => populars.create({ dataDir: dir, log: () => {}, getJSON });
+  const net = await make(async () => { asked++; return { elements: [{ type: 'way', id: 1, geometry }] }; }).network(START, 5, 'ride');
+  await make(async () => { asked++; throw new Error('not again'); }).network(START, 5, 'ride');
+  assert.strictEqual(asked, 1);
+  const p = make();
+  assert.ok(p.share({ pts: [[45, 6], [45, 6.05]] }, net) > 0.98);
+  assert.strictEqual(p.share({ pts: [[45.03, 6], [45.03, 6.05]] }, net), 0);
+  const half = p.share({ pts: [[45, 6], [45, 6.05], [45.0353, 6.05]] }, net);
+  assert.ok(half > 0.45 && half < 0.55, `${half}`);
+  assert.strictEqual(p.share({ pts: [[48, 6], [48, 6.05]] }, net), null);  // outside what was asked for
+  assert.strictEqual(await make(async () => { throw new Error('busy'); }).network([10, 10], 5, 'run'), null);
+  assert.strictEqual(p.share({ pts: [[45, 6], [45, 6.05]] }, null), null);
+});

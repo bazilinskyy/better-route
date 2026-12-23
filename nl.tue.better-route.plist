@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Template for the better-route server on this Mac. install.sh fills in __REPO__ (this repo folder), __NODE__ (the node binary) and __HOME__ (the home folder), then writes the result to ~/Library/LaunchAgents/nl.tue.better-route.plist. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>nl.tue.better-route</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__NODE__</string>
+    <string>__REPO__/app.js</string>
+  </array>
+  <key>WorkingDirectory</key><string>__REPO__</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>__HOME__/Library/Logs/better-route.log</string>
+  <key>StandardErrorPath</key><string>__HOME__/Library/Logs/better-route.log</string>
+</dict>
+</plist>

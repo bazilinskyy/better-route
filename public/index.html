@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<!-- The one page: the map, the toolbar over it, and below it the sheet with the elevation profile, the saved routes and
+     the suggestions. Scripts: state.js (the shared state and events), map.js, profile.js, saved.js, weather.js (the
+     strip under the profile, the start time), layers.js (climbs, signed routes, the coloured line), files.js (GPX and
+     FIT, other ways), suggestions.js. -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+  <title>better-route</title>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css" integrity="sha384-c6Rcwz4e4CITMbu/NBmnNS8yN2sC3cUElMEMfP3vqqKFp7GOYaaBBCqmaWBjmkjb" crossorigin="anonymous">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main id="stage">
+    <div id="map"></div>
+    <div id="toolbar">
+      <div id="sports" class="group" role="group" aria-label="Sport">
+        <button type="button" data-sport="ride">Ride</button>
+        <button type="button" data-sport="run">Run</button>
+        <button type="button" data-sport="trail">Trail</button>
+      </div>
+      <div class="group">
+        <button type="button" id="undo">Undo</button>
+        <button type="button" id="clear">Clear</button>
+        <button type="button" id="locate">Locate</button>
+        <a id="home" href="/" title="Back to cairn">cairn</a>
+      </div>
+    </div>
+    <div id="status" role="status" hidden><span id="status-text"></span><button type="button" id="retry" hidden>Retry</button></div>
+  </main>
+
+  <section id="sheet">
+    <header id="sheet-head">
+      <button type="button" id="summary" aria-expanded="true">Tap the map to start a route</button>
+      <nav id="tabs">
+        <button type="button" data-panel="profile">Profile</button>
+        <button type="button" data-panel="saved">Saved</button>
+        <button type="button" data-panel="suggestions">Suggest</button>
+      </nav>
+    </header>
+    <div id="sheet-body">
+      <div class="panel" id="panel-profile">
+        <div id="profile"><canvas id="profile-canvas"></canvas><div id="profile-readout"></div></div>
+        <div id="weather-strip"></div>
+        <div id="route-tools"></div>
+      </div>
+      <div class="panel" id="panel-saved">
+        <form id="save-form">
+          <input id="save-name" type="text" placeholder="Name of this route" maxlength="120" autocomplete="off">
+          <button type="submit" id="save">Save</button>
+        </form>
+        <div id="import"></div>
+        <ul id="saved-list"></ul>
+      </div>
+      <div class="panel" id="panel-suggestions"><div id="suggestions"></div></div>
+    </div>
+  </section>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js" integrity="sha384-NElt3Op+9NBMCYaef5HxeJmU4Xeard/Lku8ek6hoPTvYkQPh3zLIrJP7KiRocsxO" crossorigin="anonymous"></script>
+  <script src="state.js"></script>
+  <script src="map.js"></script>
+  <script src="profile.js"></script>
+  <script src="saved.js"></script>
+  <script src="weather.js"></script>
+  <script src="layers.js"></script>
+  <script src="files.js"></script>
+  <script src="suggestions.js"></script>
+</body>
+</html>
