@@ -12,7 +12,9 @@
 // password it was made with is taken away (its signing key comes from that one; the others' logins go on). 5 wrong passwords from one address, or 30 in all, within 15 minutes
 // block for 15 minutes; 20 wrong in all within a day lock every login from elsewhere until they are a day old, the app
 // restarts, or this computer asks `curl -X POST http://127.0.0.1:PORT/routes/login/unlock` (a short password would
-// otherwise fall to guessing in days). Who is signed in stays signed in. Nothing here is stored on disk.
+// otherwise fall to guessing in days). Who is signed in stays signed in. Nothing here is stored on disk. A signed-in
+// request carries req.login = { by, until }: a name for its password that tells nothing about it, and when the login
+// ends without another visit; knows(by) says whether that password still is one (push.js stops with the login by them).
 
 const crypto = require('crypto');
 const express = require('express');
@@ -55,7 +57,11 @@ const usable = (password, passwords) => [...new Set([password].concat(passwords)
 
 function create({ password, passwords, days = 30, now = () => Date.now(), log = () => {} } = {}) {
   if (typeof days !== 'number' || !(days > 0 && days <= 400)) throw new Error('login_days must be a number of days, at most 400');
-  const known = usable(password, passwords).map(p => ({ key: crypto.scryptSync(p, 'better-route login', 32), want: digest(p) }));
+  // id: a name for the password that tells nothing about it, for what is kept on disk about a login (push.js)
+  const known = usable(password, passwords).map(p => {
+    const key = crypto.scryptSync(p, 'better-route login', 32);
+    return { key, want: digest(p), id: crypto.createHmac('sha256', key).update('better-route device').digest('base64url').slice(0, 16) };
+  });
   const on = known.length > 0;  // without a usable one the middleware answers only this computer
   // the password that passes the test, or null; all are tried, so the time taken does not tell which one it was
   const which = test => known.reduce((found, p) => (test(p) ? p : found), null);
@@ -69,7 +75,7 @@ function create({ password, passwords, days = 30, now = () => Date.now(), log = 
     const m = /^(\d{1,12})\.([\w-]+)$/.exec(value || '');
     if (!m || Number(m[1]) * 1000 <= now()) return null;
     const got = digest(m[2]), by = which(p => crypto.timingSafeEqual(digest(sign(m[1], p.key)), got));
-    return by && { exp: Number(m[1]), key: by.key };
+    return by && { exp: Number(m[1]), key: by.key, id: by.id };
   };
   const cookie = (req, res, value, max) => {
     const secure = req.secure || /^https\b/i.test(req.headers['x-forwarded-proto'] || '') ? '; Secure' : '';
@@ -157,6 +163,7 @@ function create({ password, passwords, days = 30, now = () => Date.now(), log = 
       if (login.exp - now() / 1000 < days * 86400 - RENEW_S) signIn(req, res, login.key);  // a visit renews it, at most once an hour
       res.set('Cache-Control', 'private, no-cache');  // no copy in the tunnel's cache
       req.signedIn = true;
+      req.login = { by: login.id, until: now() + days * 86400e3 };  // which password, and until when without another visit
       return next();
     }
     // a page opened: to the login, and back here after it; what a page asks for: 401, and state.js goes to the login
@@ -165,7 +172,10 @@ function create({ password, passwords, days = 30, now = () => Date.now(), log = 
     return res.status(401).set('X-Better-Route-Login', '1').json({ error: 'sign in first' });
   }
 
-  return { on, middleware };
+  // is the password with this id still one of them?
+  const knows = id => known.some(p => p.id === id);
+
+  return { on, middleware, knows };
 }
 
 module.exports = { create, usable, loopback, safeNext, hostOf, LOCAL_HOSTS };

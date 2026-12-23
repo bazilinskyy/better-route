@@ -296,7 +296,7 @@ function create({ cairn, route, style, wx, fresh, suggest, pois = { near: async 
   // devices get them, a device added or taken away, and a message to try it
   api.use('/push', (_req, res, next) => { if (push) next(); else res.status(404).json({ error: 'not found' }); });
   api.get('/push', (_req, res) => res.json({ key: push.key(), devices: push.count() }));
-  api.post('/push', wrap((req, res) => { push.add((req.body || {}).subscription); res.json({ ok: true, devices: push.count() }); }));
+  api.post('/push', wrap((req, res) => { push.add((req.body || {}).subscription, req.login); res.json({ ok: true, devices: push.count() }); }));
   api.delete('/push', wrap((req, res) => { push.remove((req.body || {}).endpoint); res.json({ ok: true }); }));
   api.post('/push/test', wrap(async (_req, res) => res.json(await push.send({
     title: 'better-route', body: 'Notifications work: the briefing of each evening of a trip comes like this.', url: './#tomorrow', tag: 'test'
@@ -375,6 +375,17 @@ function main() {
   const segments = local && config.brouter_segments
     ? require('./segments').create({ dir: home(config.brouter_segments), userAgent, maxGb: Number(config.brouter_segments_gb) || 20 }) : null;
   const route = require('./route').create({ dataDir, userAgent, local, segments });
+  // its map files: once a day the old ones are brought up to date, and those around the stays of the next two weeks
+  // are fetched before a route there is asked for
+  if (segments) {
+    const day = ms => new Date(Date.now() + ms).toISOString().slice(0, 10);
+    const maps = () => {
+      try { segments.ahead(cairn.places(day(0)).filter(s => s.start <= day(14 * 864e5)).map(s => [s.lat, s.lon])); } catch (e) { console.error(`[segments] ${e.message}`); }
+      segments.refresh().catch(e => console.error(`[segments] ${e.message}`));
+    };
+    setTimeout(maps, 5 * 60e3).unref();
+    setInterval(maps, 864e5).unref();
+  }
   const style = require('./style').create({ cairn, dataDir });
   const wx = require('./wx').create({ dataDir, userAgent });
   const fresh = require('./fresh').create({ cairn, dataDir });
@@ -393,9 +404,10 @@ function main() {
 
   const garmin = require('./garmin').create({ enabled: config.garmin_upload === true, uv: config.uv, tokenDir: config.garmin_token_dir, log: console.log });
 
-  // notifications by Web Push; "push_contact" is how a push service can reach whoever runs this
+  // notifications by Web Push; "push_contact" is how a push service can reach whoever runs this. A device gets them
+  // as long as its login lasts
   let push;
-  try { push = require('./push').create({ dataDir, contact: config.push_contact, log: console.log }); } catch (e) { stop(`push_contact: ${e.message}`); }
+  try { push = require('./push').create({ dataDir, contact: config.push_contact, known: auth.knows, log: console.log }); } catch (e) { stop(`push_contact: ${e.message}`); }
 
   // the evening-before briefing: looked at every 10 minutes and once soon after the start; told to the phone by push
   const brief = require('./brief').create({

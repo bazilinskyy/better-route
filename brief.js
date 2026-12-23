@@ -8,7 +8,12 @@
 // window of starts that are about as good, its closed stretches and its snow and storm warnings, and at new routes from
 // the stay (suggest.js, one search per sport that is on). The headline is the saved route that fits (nothing closed,
 // score at least week.js's LOW) with the highest score, else the new route with the highest total whose weather is good
-// enough, else none, and it says why. What cannot be read is said to be not known, never guessed.
+// enough, else none, and it says why. What cannot be read is said to be not known, never guessed. Each pick says whether
+// it fits the day (fits), so that the page does not call the start of a poor one good.
+//
+// A new route that is opened is saved by the page as an automatic route. As long as it is as it was suggested it is
+// not one of "your saved routes" for a later briefing: the search may suggest it again as what it is, a new route. Which
+// ones were opened is kept in opened.json; change the route, or give it a name, and it is yours.
 //
 // Making one takes minutes, one at a time; suggest.js runs one search at a time too, so a search of your own is waited
 // for, and one started meanwhile stops the briefing's. The settings and the briefings of the last week are JSON files in
@@ -16,6 +21,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const starts = require('./starts');
 const week = require('./week');
 const { metres } = require('./route');
@@ -33,6 +39,7 @@ const WINDOW = 0.05;                 // a start whose score is this close to the
 const CLOSED_MS = 25e3;              // closed roads are waited for this long, as in the Week tab
 const BUSY_EVERY_MS = 10e3, BUSY_MS = 5 * 60e3;  // a search of yours is waited for: how often asked, and how long
 const KEEP_DAYS = 7;
+const OPENED = 300;                  // new routes opened from a briefing that are remembered
 
 const fail = (status, message) => Object.assign(new Error(message), { status });
 const addDays = (day, n) => new Date(Date.parse(`${day}T00:00:00Z`) + n * 864e5).toISOString().slice(0, 10);
@@ -81,10 +88,13 @@ function windowOf(list, near = WINDOW) {
 }
 
 const weatherOf = p => (p.kind === 'saved' ? p.score : p.weather);
+// does the pick fit the day: nothing closed on it, and weather good enough
+const fits = p => !p.closed.length && weatherOf(p) !== null && weatherOf(p) >= week.LOW;
+// a route by its line: the same for a new route as it was suggested and for its copy saved from the page
+const markOf = r => crypto.createHash('sha1').update(JSON.stringify([r.sport, r.pts.length, r.pts[0], r.pts[r.pts.length >> 1], r.pts[r.pts.length - 1]])).digest('hex');
 
 // the pick to put at the top: its n, or null
 function headline(picks) {
-  const fits = p => !p.closed.length && weatherOf(p) !== null && weatherOf(p) >= week.LOW;
   const top = kind => picks.filter(p => p.kind === kind && fits(p)).sort((a, b) => b.score - a.score)[0];
   const best = top('saved') || top('idea');
   return best ? best.n : null;
@@ -119,7 +129,7 @@ function words(briefing) {
 
 function create({ cairn, route, style, wx, suggest, closed = null, dataDir, notify = async () => ({ sent: 0 }), now = () => Date.now(), log = console.log,
   sleep = ms => new Promise(done => setTimeout(done, ms)) }) {
-  const dir = path.join(dataDir, 'briefing'), settingsFile = path.join(dir, 'settings.json');
+  const dir = path.join(dataDir, 'briefing'), settingsFile = path.join(dir, 'settings.json'), openedFile = path.join(dir, 'opened.json');
   const when = starts.create({ wx, style, now });
   const offsets = new Map();  // 'lat,lon' -> { offset, at }
   let job = null;             // { day, step, search } while a briefing is being made
@@ -138,6 +148,7 @@ function create({ cairn, route, style, wx, suggest, closed = null, dataDir, noti
   const kept = () => {  // the days that have a briefing
     try { return fs.readdirSync(dir).map(f => /^(\d{4}-\d\d-\d\d)\.json$/.exec(f)).filter(Boolean).map(m => m[1]); } catch (_) { return []; }
   };
+  const opened = () => { const list = readJSON(openedFile); return Array.isArray(list) ? list.filter(m => typeof m === 'string') : []; };
 
   function settings() {
     try { return checkSettings(readJSON(settingsFile) || {}); } catch (e) { log(`[brief] settings: ${e.message}`); return checkSettings({}); }
@@ -200,9 +211,10 @@ function create({ cairn, route, style, wx, suggest, closed = null, dataDir, noti
   const facts = r => ({ km: round(r.km[r.km.length - 1], 1), gain: r.gain, hours: round(style.duration(r).elapsed / 3600, 2) });
 
   function nearby(stay) {
-    const list = route.list().sort((a, b) => Boolean(a.auto) - Boolean(b.auto)), out = [];
+    const list = route.list().sort((a, b) => Boolean(a.auto) - Boolean(b.auto)), out = [], ideas = new Set(opened());
     for (const { id } of list) {
       const r = route.get(id);
+      if (r && r.auto && ideas.has(markOf(r))) continue;  // a new route that was only opened: not yet one of yours
       if (r && metres(r.pts[0], [stay.lat, stay.lon]) <= NEAR_M) out.push(r);
       if (out.length === ROUTES) break;
     }
@@ -275,7 +287,7 @@ function create({ cairn, route, style, wx, suggest, closed = null, dataDir, noti
         notes.push(`No new ${sportWord(sport)} ideas: ${e.status ? e.message : 'something went wrong'}.`);
       }
     }
-    const picks = [...mine, ...fresh].map((p, n) => ({ n, ...p })), top = headline(picks);
+    const picks = [...mine, ...fresh].map((p, n) => ({ n, ...p, fits: fits(p) })), top = headline(picks);
     const briefing = {
       day, made: new Date(now()).toISOString(), stay: { name: stay.name, place: stay.place, lat: stay.lat, lon: stay.lon, arriving: !!stay.arriving },
       offset: stay.offset, headline: top, rest: top === null ? restOf(picks) : null, notes, picks
@@ -342,13 +354,18 @@ function create({ cairn, route, style, wx, suggest, closed = null, dataDir, noti
     return { settings: settings(), stay, making: making(), briefing: latest() };
   }
 
-  // an idea's whole route, as the page loads one, or null
+  // an idea's whole route, as the page loads one, or null; remembered as opened (see the top)
   function idea(day, n) {
     const b = read(day), p = b && b.picks.find(x => x.n === n);
-    return (p && p.route) || null;
+    if (!p || !p.route) return null;
+    try {
+      const mark = markOf(p.route), list = opened();
+      if (!list.includes(mark)) writeJSON(openedFile, [...list, mark].slice(-OPENED));
+    } catch (e) { log(`[brief] opened: ${e.message}`); }
+    return p.route;
   }
 
   return { tick, start, status, settings, update, idea };
 }
 
-module.exports = { create, checkSettings, stayFor, windowOf, headline, restOf, words, DEFAULTS };
+module.exports = { create, checkSettings, stayFor, windowOf, headline, restOf, words, fits, DEFAULTS };

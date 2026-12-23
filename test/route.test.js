@@ -6,6 +6,7 @@ const assert = require('node:assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const http = require('http');
 const routes = require('../route');
 
 // 0.001 degrees of latitude is about 111 m; heights go up 100 m, down 40 m, with a 2 m wiggle that must not count
@@ -177,4 +178,82 @@ test('the BRouter on this computer is asked first, and the public one when it ca
   assert.strictEqual(calls.length, 4);
   assert.strictEqual(route.asked(), 2);
   assert.deepStrictEqual(logs, []);
+});
+
+test('a run that takes long here is drawn with the trail profile meanwhile, and is the running one once that has come', async t => {
+  const HERE = 'http://127.0.0.1:17777/brouter';
+  const STEEP = JSON.parse(JSON.stringify(GEOJSON));
+  STEEP.features[0].geometry.coordinates[1] = [10.001, 50.001, 180];
+  let release, quick = false;
+  const worked = new Promise(done => { release = done; });
+  const { route, calls } = setup(t, async (_n, url) => {
+    if (!/profile=hiking-beta/.test(url)) return STEEP;
+    if (!quick) await worked;
+    return GEOJSON;
+  }, { local: HERE, slow: 20 });
+  const profiles = () => calls.map(c => /profile=([\w-]+)/.exec(c.url)[1]);
+
+  const first = await route.plan(WAYPOINTS, 'run');
+  assert.deepStrictEqual([first.sport, first.stand_in, first.pts[1][1]], ['run', 'trail', 10.001]);
+  assert.deepStrictEqual(profiles(), ['hiking-beta', 'hiking-mountain']);
+  assert.ok(calls.every(c => c.url.startsWith(HERE)));
+  // asked again while the running one is still worked out: that one is not asked a second time
+  assert.strictEqual((await route.plan(WAYPOINTS, 'run')).stand_in, 'trail');
+  assert.deepStrictEqual(profiles(), ['hiking-beta', 'hiking-mountain', 'hiking-mountain']);
+
+  release();
+  await new Promise(done => setTimeout(done, 20));
+  const real = await route.plan(WAYPOINTS, 'run');
+  assert.deepStrictEqual([real.stand_in, real.pts[1][1]], [undefined, 10]);
+  assert.strictEqual(calls.length, 3);  // kept when it came
+  // the trail route itself was not kept under the run's name, and a trail run is asked as itself
+  assert.strictEqual((await route.plan(WAYPOINTS, 'trail')).stand_in, undefined);
+  assert.strictEqual(calls.length, 4);
+
+  // a run that is answered in time is the running one, and a ride is waited for however long it takes
+  quick = true;
+  const far = [[50, 10], [50.01, 10]];
+  assert.strictEqual((await route.plan(far, 'run')).stand_in, undefined);
+  assert.deepStrictEqual(profiles().slice(4), ['hiking-beta']);
+  assert.strictEqual(route.asked(), 0);
+});
+
+test('a slow run whose stand-in fails too goes to the public server', async t => {
+  const HERE = 'http://127.0.0.1:17777/brouter';
+  const logs = [];
+  const { route, calls } = setup(t, async (_n, url) => {
+    if (!url.startsWith(HERE)) return GEOJSON;
+    if (/profile=hiking-beta/.test(url)) return new Promise(() => {});
+    throw new Error('BRouter: no track found');
+  }, { local: HERE, slow: 10, log: m => logs.push(m) });
+  const r = await route.plan(WAYPOINTS, 'run');
+  assert.strictEqual(r.stand_in, undefined);
+  assert.match(calls[2].url, /^https:\/\/brouter\.de\/brouter\?.*profile=hiking-beta/);
+  assert.strictEqual(route.asked(), 1);
+  assert.strictEqual(logs.length, 1);
+});
+
+test('an answer that ends by closing the connection, as a BRouter of your own gives it, is read whole', async t => {
+  // long, so that it comes in many pieces
+  const big = JSON.parse(JSON.stringify(GEOJSON));
+  big.features[0].properties.filler = 'x'.repeat(3e6);
+  const body = JSON.stringify(big);
+  const server = http.createServer((req, res) => {
+    const bad = req.url.includes('nowhere');
+    res.useChunkedEncodingByDefault = false;  // no length and no chunks: the end of the connection is the end
+    res.writeHead(bad ? 400 : 200, { Connection: 'close', 'Content-Type': bad ? 'text/plain' : 'application/vnd.geo+json' });
+    if (bad) return res.end('datafile E10_N50.rd5 not found\n');
+    for (let i = 0; i < body.length; i += 65536) res.write(body.slice(i, i + 65536));
+    res.end();
+  }).listen(0, '127.0.0.1');
+  await new Promise(done => server.on('listening', done));
+  t.after(() => server.close());
+  const here = `http://127.0.0.1:${server.address().port}/brouter`;
+  const { route } = setup(t, undefined, { getJSON: undefined, local: here });
+  const all = await Promise.all([0, 1, 2, 3].map(i => route.plan([[50, 10], [50.005 + i / 1000, 10]], 'ride')));
+  assert.ok(all.every(r => r.pts.length === 6));
+  assert.strictEqual(route.asked(), 0);
+  await assert.rejects(routes.fetchJSON(`${here}?nowhere`, {}), e => e.status === 502 && e.message === 'BRouter: datafile E10_N50.rd5 not found');
+  server.close();
+  await assert.rejects(routes.fetchJSON(`${here}?gone`, {}), e => e.status === 502 || e.code === 'ECONNREFUSED');
 });

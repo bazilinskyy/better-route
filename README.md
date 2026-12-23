@@ -48,7 +48,9 @@ The page has six tabs: Profile, Saved, Suggest, Pace, Week and Tomorrow.
   answers in a fraction of a second. Otherwise the public server at `brouter.de` is asked, which can take many
   seconds: requests to it are spaced by 1.1 seconds and sent with an identifying User-Agent. A route that takes
   longer than 50 seconds is answered with "took too long"; it is kept when it comes, so asking again is answered at
-  once. Every answer is cached in `data/cache/brouter/`, so the same route is asked for once. Saved routes
+  once. The running profile can take a quarter of a minute in steep country: when the BRouter here has not answered
+  a run within 4 seconds, the route is drawn with the trail profile instead and the page says so; the running one is
+  worked out meanwhile and kept, so Retry a little later gives it. Every answer is cached in `data/cache/brouter/`, so the same route is asked for once. Saved routes
   are one JSON file each in `data/routes/`. The page saves the route you are working on by itself, about two seconds
   after its last change, under a made-up name such as "Ride 42 km, 23 Dec 14:05" (marked "auto" in the Saved list).
   Typing a name and pressing Save makes it a named route. A named route is never overwritten by itself: changing
@@ -86,7 +88,9 @@ The page has six tabs: Profile, Saved, Suggest, Pace, Week and Tomorrow.
   for checking the files. Long routes are thinned to 40 course points or fewer, keeping the summits.
 - `segments.js`: the map files of a BRouter on this computer, one per region of 5 by 5 degrees. A route in a region
   whose file is missing goes to the public server once, and the file is fetched from `brouter.de` in the background
-  for the next time. The folder is kept under a size; the files used longest ago go first.
+  for the next time. The files around the stays of the next two weeks (from Cairn) are fetched ahead, and once a day
+  the files used in the last 90 days are checked: one not checked for 30 days is fetched again when `brouter.de` has
+  a newer one, at most 6 a day. The folder is kept under a size; the files used longest ago go first.
 - `garmin.js` and `garmin_upload.py`: sending a route to Garmin Connect as a private course. See Garmin below.
 - `suggest.js`: suggestions. It makes candidate loops and routes through famous climbs (from Cairn), through
   triangles towards the compass points, and through BRouter's alternatives, routes each with BRouter, and scores
@@ -96,7 +100,9 @@ The page has six tabs: Profile, Saved, Suggest, Pace, Week and Tomorrow.
   Routes over closed roads are left out and listed with the reason.
 - `popular.js`: signed routes. It asks the public Overpass servers (`overpass-api.de` and a second mirror) for the
   signed cycling or hiking routes of an area, once a month per area, cached in `data/cache/popular/`. It is used
-  to put the corners of suggested loops on real ways. If Overpass does not answer, the popularity part is simply left out.
+  to put the corners of suggested loops on real ways. A search waits for it 8 seconds at most; the answer, when it
+  comes later, is kept for the next search, and after a failure the area is not asked for again for 15 minutes. If
+  Overpass does not answer, the popularity part is simply left out.
 - `starts.js`: the clock. It turns times into the local day and time of the route's start, using Open-Meteo's
   offset for the start point, and finds the best start of each day.
 - `week.js`: the plan of a trip. It takes each route's best start per day (from `starts.js`) and its closed
@@ -106,14 +112,16 @@ The page has six tabs: Profile, Saved, Suggest, Pace, Week and Tomorrow.
 - `brief.js`: the evening-before briefing. A trip is when Cairn knows a stay. At the set time (19:00 where the stay
   is) it looks at the saved routes that start within 30 km of the stay (at most 8, named ones first) and runs a
   suggestion search from the stay for each sport that is on. The headline is the best saved route that fits, else the
-  best new route, else a rest day with the reason. It takes a minute or two (several with the public routing
+  best new route, else a rest day with the reason. A new route that you only opened (the page then saves it as an
+  automatic route) does not count as one of your saved routes until you change it or give it a name. It takes a minute or two (several with the public routing
   server). The settings and the briefings of the last week are in `data/briefing/`. When it is made in the evening,
   its few words go to the phones that asked for notifications.
 - `push.js`: notifications by Web Push. The server has its own key pair (`data/push/vapid.json`), each message is
   encrypted for the one device, and only addresses of the push services that browsers use are ever stored or asked
   (`data/push/devices.json`, at most 10 devices). `public/notify.js` turns them on, in the Tomorrow tab;
   `public/sw.js` shows them. On an iPhone or iPad this works only for the page added to the Home Screen and opened
-  from there. Signing out stops them for that device.
+  from there. A device gets them as long as its login lasts: signing out stops them, and so does a login that has
+  run out (30 days without a visit, by `login_days`) or whose password was taken out of `secret`.
 - `public/`: the page, plain scripts and CSS with no build step. Leaflet 1.9.4 comes from a CDN. The map uses
   OpenStreetMap tiles, OpenTopoMap, Waymarked Trails tiles (cycling, mountain bike and hiking networks, from the
   browser) and OpenStreetMap GPS trace tiles, each only when its layer is switched on.
@@ -198,8 +206,8 @@ requests. It needs Java and, per region, a map file of 20 to 250 MB.
    `~/brouter/segments4`, and restart better-route.
 
 The first route in a region still goes to the public server, while that region's map file is fetched; the log says
-`[segments] E5_N45 fetched`. A route near the edge of a region needs the neighbour's file too. The files are never
-refreshed: delete one to have the newer map fetched. When the BRouter here fails or is not running, the public
+`[segments] E5_N45 fetched`; the regions of your next stays are fetched ahead. A route near the edge of a region needs
+the neighbour's file too. A file in use is fetched again about once a month when there is a newer one. When the BRouter here fails or is not running, the public
 server is asked, so nothing breaks without it.
 
 ## From anywhere: a password and a tunnel
@@ -355,7 +363,8 @@ data, tracks, saved routes and caches. The repository holds no personal data: it
 - The weather is a forecast and says nothing about the road itself.
 - Suggestions use Overpass, and BRouter's public server unless you run a BRouter of your own, and take up to a minute or two. They can be slow or fail when those servers are busy.
 - Without a BRouter of your own, a route can take 5 to 20 seconds or more, and longer with every point you add.
-- Notifications need the page on the phone's Home Screen (iPhone and iPad), and a device keeps getting them until it signs out or turns them off, also after its login has run out.
+- Notifications need the page on the phone's Home Screen (iPhone and iPad). They stop when the device's login runs out: open the page at least once a month.
+- A run in steep country may first be drawn with the trail profile, which takes harder paths; the page says so, and Retry gives the running route once it is worked out.
 - Closed roads and places also use Overpass. When it does not answer, the page says closed roads are not known, and the places list can be incomplete.
 - Routing is by BRouter's profiles only. better-route has no routing engine of its own.
 - There are no accounts: everyone who signs in sees and changes the same routes, whichever password they used.

@@ -41,6 +41,7 @@ const MAX_REQUESTS = 12;        // to BRouter, for one job
 const ENOUGH = 10;              // routes
 const KEEP = 6;                 // of them are told
 const PAUSE_MS = 3000;          // cairn gives brouter.de the same
+const AREA_MS = 8000;           // the signed routes of the area are waited for this long at most
 const CACHED_MS = 60;           // an answer this quick came from the cache: no pause after it (when route.js cannot say who was asked)
 const JOBS_KEPT = 5;
 
@@ -346,14 +347,14 @@ function create({ route, style, wx, fresh, cairn, popular = null, closed = null,
     let size = q.km ?? (q.hours !== null ? kmIn(q.hours, q.sport) : null);  // km wanted
     let asked = q.hours ?? q.km;                                             // in what was asked: hours or km
     const straight = km(q.start, end);
-    let net = null;
-    if (popular) {
+    const signed = async () => {
+      if (!popular) return null;
       try {
         const middle = [(q.start[0] + end[0]) / 2, (q.start[1] + end[1]) / 2];
-        net = await popular.network(middle, straight / 2 + Math.max(3, (size || straight) / DETOUR[q.sport] / 2.6), q.sport);
-      } catch (e) { log(`[suggest] popularity: ${e.message}`); }
-    }
-    const offset = await when.offsetOf({ sport: q.sport, pts: [[...q.start, null]], km: [0] });
+        return await popular.network(middle, straight / 2 + Math.max(3, (size || straight) / DETOUR[q.sport] / 2.6), q.sport, { within: AREA_MS });
+      } catch (e) { log(`[suggest] popularity: ${e.message}`); return null; }
+    };
+    const [net, offset] = await Promise.all([signed(), when.offsetOf({ sport: q.sport, pts: [[...q.start, null]], km: [0] })]);
     if (stopped()) return;
 
     let factor = DETOUR[q.sport], lastAsk = 0, seq = 0;

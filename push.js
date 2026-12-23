@@ -1,13 +1,18 @@
 'use strict';
 // Notifications to a phone or a browser by Web Push, the sending side (public/sw.js shows them, public/notify.js turns
-// them on). create({ dataDir, contact, fetch, now, log }) returns { key, add, remove, count, send }. contact is how a
-// push service can reach whoever runs this: an https or mailto address.
+// them on). create({ dataDir, contact, known, fetch, now, log }) returns { key, add, remove, count, send }. contact is
+// how a push service can reach whoever runs this: an https or mailto address.
 //
 // The server says who it is with its own key pair (VAPID, RFC 8292), made on first use and kept in
 // <dataDir>/push/vapid.json: a browser's subscription holds only for that key, so losing it means turning notifications
 // on again. Each message is encrypted for the one device (RFC 8291, the aes128gcm coding of RFC 8188), so the push
 // service cannot read it. The devices are kept in <dataDir>/push/devices.json, at most MAX_DEVICES. The server POSTs to
 // whatever is stored there, so only an address of a push service that browsers use is ever stored or asked.
+//
+// A device gets messages only as long as it is signed in. add() takes the login it was turned on with (auth.js's
+// req.login: { by, until }), and the page sends it again on every visit, which moves `until` on as a visit renews the
+// login itself. Once `until` has passed, or the password is no longer one (known(by) is false), the device is taken
+// off the list the next time the list is used. A device added from this computer has no login and stays.
 
 const crypto = require('crypto');
 const fs = require('fs');
@@ -59,13 +64,19 @@ function subscriptionOf(given) {
   return { endpoint: u.href, keys: { p256dh: b64(point), auth: b64(auth) } };
 }
 
+// the login of a device as it is stored: { by, until }, or {} for none (or one that cannot be read)
+function loginOf(given) {
+  const { by, until } = given || {};
+  return typeof by === 'string' && /^[\w-]{1,40}$/.test(by) && Number.isFinite(until) ? { by, until } : {};
+}
+
 // text cut to a number of characters, never through one
 const cut = (text, most) => {
   const chars = Array.from(String(text ?? ''));
   return chars.length > most ? `${chars.slice(0, most - 1).join('')}…` : chars.join('');
 };
 
-function create({ dataDir, contact, fetch = globalThis.fetch, now = () => Date.now(), log = console.log } = {}) {
+function create({ dataDir, contact, known = () => true, fetch = globalThis.fetch, now = () => Date.now(), log = console.log } = {}) {
   if (!/^(https:\/\/|mailto:)[^\s]+$/.test(String(contact))) throw new Error('contact must be an https or mailto address');
   const dir = path.join(dataDir, 'push'), vapidFile = path.join(dir, 'vapid.json'), devicesFile = path.join(dir, 'devices.json');
   let pair = null;  // { publicKey (base64url), privateKey (a KeyObject) }
@@ -94,15 +105,23 @@ function create({ dataDir, contact, fetch = globalThis.fetch, now = () => Date.n
     return pair;
   }
 
-  // the stored devices, the oldest first; checked again, as they are what gets asked
+  // the stored devices, the oldest first; checked again, as they are what gets asked. One whose login has ended is
+  // taken off the list here
   function devices() {
     let list;
     try { list = readJSON(devicesFile) || []; } catch (e) { log(`[push] the devices cannot be read: ${e.code || e.name}`); return []; }
-    return (Array.isArray(list) ? list : []).flatMap(d => { try { return [subscriptionOf(d)]; } catch (_) { return []; } });
+    const all = (Array.isArray(list) ? list : []).flatMap(d => { try { return [{ ...subscriptionOf(d), ...loginOf(d) }]; } catch (_) { return []; } });
+    const signedIn = all.filter(d => d.by === undefined || (d.until > now() && known(d.by)));
+    if (signedIn.length < all.length) {
+      log(`[push] ${all.length - signedIn.length} device(s) taken off: the login ended`);
+      try { writeJSON(devicesFile, signedIn); } catch (e) { log(`[push] the devices cannot be written: ${e.code || e.name}`); }
+    }
+    return signedIn;
   }
 
-  function add(subscription) {
-    const device = subscriptionOf(subscription);
+  // login: req.login of the request that turns it on, nothing from this computer
+  function add(subscription, login) {
+    const device = { ...subscriptionOf(subscription), ...loginOf(login) };
     writeJSON(devicesFile, [...devices().filter(d => d.endpoint !== device.endpoint), device].slice(-MAX_DEVICES));
   }
 

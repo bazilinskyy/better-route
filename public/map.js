@@ -86,8 +86,16 @@
     status('Routing ...');
     try {
       const route = await BR.api('plan', 'POST', { waypoints, sport });
-      routed.set(waypoints, route);
-      if (!outdated()) { BR.stale = false; good = { waypoints, sport }; status(''); BR.setRoute(route); }
+      // a run drawn with the trail profile, as the running one takes long here: not remembered, Retry asks for the real one
+      const standIn = route.stand_in === 'trail';
+      if (!standIn) routed.set(waypoints, route);
+      if (!outdated()) {
+        BR.stale = false;
+        good = { waypoints, sport };
+        again = null;
+        status(standIn ? 'Drawn as a trail run: the running route takes long to work out here. Retry in a moment for it.' : '', standIn);
+        BR.setRoute(route);
+      }
     } catch (e) {
       if (!outdated()) {
         if (e.offline && good) takeBack(waypoints, sport, e.slow);

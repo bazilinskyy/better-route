@@ -11,11 +11,11 @@ const app = require('../app');
 const PASSWORD = 'open <sesame> & "go"', NAME = 'routes.example.com', DAY = 86400e3;
 const T0 = Date.parse('2026-07-14T08:00:00Z');
 
-async function setup(t, { password = PASSWORD, passwords, days } = {}) {
+async function setup(t, { password = PASSWORD, passwords, days, push } = {}) {
   const clock = { t: T0 }, logs = [];
   const auth = auths.create({ password, passwords, days, now: () => clock.t, log: m => logs.push(m) });
   const cairn = { activities: () => [], trackIds: () => [], places: () => [], climbs: () => [] };
-  const server = app.create({ cairn, route: { list: () => [] }, style: {}, wx: {}, fresh: {}, suggest: {}, auth, hosts: [NAME], log: () => {} }).listen(0, '127.0.0.1');
+  const server = app.create({ cairn, route: { list: () => [] }, style: {}, wx: {}, fresh: {}, suggest: {}, auth, push, hosts: [NAME], log: () => {} }).listen(0, '127.0.0.1');
   await new Promise(done => server.on('listening', done));
   t.after(() => server.close());
   const ask = (path, { method = 'GET', headers = {}, body } = {}) => new Promise((done, failed) => {
@@ -31,7 +31,7 @@ async function setup(t, { password = PASSWORD, passwords, days } = {}) {
   const login = (given, { next = '/routes/', ...more } = {}) => outside('/routes/login', {
     ...more, method: 'POST', body: new URLSearchParams({ password: given, next }).toString(), headers: { 'Content-Type': 'application/x-www-form-urlencoded' } });
   const visit = cookie => outside('/routes/api/routes', { headers: { Cookie: cookie } });
-  return { clock, logs, ask, outside, login, visit };
+  return { clock, logs, ask, outside, login, visit, auth };
 }
 const pair = r => r.cookie.split(';')[0];
 
@@ -193,4 +193,26 @@ test('after the login only to a path inside /routes/', () => {
     assert.strictEqual(auths.safeNext(bad), '/routes/', String(bad));
   }
   assert.doesNotMatch(auths.safeNext('/routes/\r\nSet-Cookie: x'), /[\r\n]/);
+});
+
+test('a signed-in request says which password it has and until when; this computer has no login', async t => {
+  const added = [], push = { key: () => 'KEY', count: () => added.length, add: (s, login) => added.push(login), remove: () => true, send: async () => ({}) };
+  const { login, outside, ask, auth, clock } = await setup(t, { passwords: ['second one'], days: 30, push });
+  const turnOn = (how, cookie) => how('/routes/api/push', { method: 'POST', body: '{"subscription":{}}', headers: { 'Content-Type': 'application/json', ...(cookie ? { Cookie: cookie } : {}) } });
+  const first = pair(await login(PASSWORD)), second = pair(await login('second one'));
+  assert.strictEqual((await turnOn(outside)).status, 401);
+  assert.strictEqual((await turnOn(outside, first)).status, 200);
+  clock.t += DAY;
+  assert.strictEqual((await turnOn(outside, second)).status, 200);
+  assert.strictEqual((await turnOn(ask)).status, 200);
+  const [a, b, here] = added;
+  assert.match(a.by, /^[\w-]{16}$/);
+  assert.notStrictEqual(a.by, b.by);
+  assert.deepStrictEqual([a.until, b.until], [T0 + 30 * DAY, T0 + 31 * DAY]);
+  assert.strictEqual(here, undefined);
+  assert.ok(!JSON.stringify(added).includes('sesame'));
+  assert.ok(auth.knows(a.by) && auth.knows(b.by) && !auth.knows('nobody'));
+  // the same password gives the same name after a restart; one taken away is not known
+  const later = auths.create({ password: 'second one' });
+  assert.deepStrictEqual([later.knows(a.by), later.knows(b.by)], [false, true]);
 });

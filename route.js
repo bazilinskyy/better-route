@@ -5,6 +5,10 @@
 // region (segments.js, which fetches the missing ones for the next time): it answers in a fraction of a second. Else,
 // and when that one fails, the public server (https://brouter.de/brouter), which can take many seconds: at most about
 // one request a second with an identifying User-Agent, one at a time.
+// The running profile can take a quarter of a minute in steep country, where the trail profile takes a fraction of a
+// second. So when the BRouter here has not answered a run within SLOW_MS, the route is drawn with the trail profile
+// instead and says so (stand_in: 'trail'); it is not kept. The running one is worked out to the end meanwhile and
+// kept, so asking again a little later gives it.
 // Saved routes are one JSON file each in <dataDir>/routes/. A route is { sport, pts: [[lat, lon, ele], ...],
 // km: [distance at each point], gain, loss }.
 //
@@ -21,11 +25,15 @@
 
 const fs = require('fs');
 const path = require('path');
+const http = require('http');
 const crypto = require('crypto');
 
 const BROUTER = 'https://brouter.de/brouter';
 const PROFILES = { ride: 'fastbike', run: 'hiking-beta', trail: 'hiking-mountain' };
+const STAND_IN = { run: 'trail' };  // the sport whose profile is used when this one's takes too long here
+const SLOW_MS = 4000;
 const SPACING_MS = 1100;
+const ANSWER_MS = 90000;
 const MAX_WAYPOINTS = 60;
 const NOISE_M = 5;  // a change of height smaller than this is not counted as climbing or descending
 
@@ -169,21 +177,41 @@ function fromGeoJSON(d) {
   });
 }
 
+// A BRouter of your own ends its answer by closing the connection, without saying how long it is. Node's fetch has
+// stopped the whole program on such an answer (an assertion deep inside it, when a long answer ends while it is being
+// read), so a plain http address is read with the http module
+function plainText(url, headers, ms) {
+  return new Promise((done, failed) => {
+    const req = http.get(url, { headers, agent: false }, res => {
+      const parts = [];
+      res.on('data', part => parts.push(part)).on('error', failed)
+        .on('end', () => done({ ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode, text: Buffer.concat(parts).toString('utf8') }));
+    });
+    req.setTimeout(ms, () => req.destroy(new Error('no answer in time')));
+    req.on('error', failed);
+  });
+}
+
 async function fetchJSON(url, headers) {
-  const res = await fetch(url, { headers, signal: AbortSignal.timeout(90000) });
-  const text = await res.text();
-  if (res.ok) {
+  let ok, status, text;
+  if (url.startsWith('http://')) ({ ok, status, text } = await plainText(url, headers, ANSWER_MS));
+  else {
+    const res = await fetch(url, { headers, signal: AbortSignal.timeout(ANSWER_MS) });
+    [ok, status, text] = [res.ok, res.status, await res.text()];
+  }
+  if (ok) {
     try { return JSON.parse(text); } catch (_) { /* BRouter says what is wrong in plain text */ }
   }
-  throw fail(502, `BRouter: ${text.trim().split('\n')[0].slice(0, 200) || 'HTTP ' + res.status}`);
+  throw fail(502, `BRouter: ${text.trim().split('\n')[0].slice(0, 200) || 'HTTP ' + status}`);
 }
 
 // getJSON(url, headers) -> parsed JSON (throws on failure); the default uses fetch
 // local: the address of a BRouter on this computer ('' for none); segments: its map files (segments.js), or null when
 // it is taken to have them all
-function create({ getJSON = fetchJSON, dataDir, userAgent, spacing = SPACING_MS, local = '', segments = null, log = console.log }) {
+function create({ getJSON = fetchJSON, dataDir, userAgent, spacing = SPACING_MS, local = '', segments = null, slow = SLOW_MS, log = console.log }) {
   const cacheDir = path.join(dataDir, 'cache', 'brouter'), routeDir = path.join(dataDir, 'routes');
   let queue = Promise.resolve(), last = 0, asked = 0;
+  const late = new Map();  // cache file -> the answer of the BRouter here that is still being waited for
 
   // the BRouter on this computer: not queued, as it serves nobody else; null when it cannot answer this one
   async function here(waypoints, query) {
@@ -191,12 +219,33 @@ function create({ getJSON = fetchJSON, dataDir, userAgent, spacing = SPACING_MS,
       const names = segments.needed(waypoints);
       if (!segments.ready(names)) { segments.want(names); return null; }
     }
+    return ask(query);
+  }
+  async function ask(query) {
     try { return await getJSON(`${local}?${query}`, {}); } catch (e) {
       const missing = /datafile (\w+)\.rd5 not found/.exec(e.message);
       if (missing && segments) segments.want([missing[1]]);
       else log(`[route] the BRouter here: ${e.message}`);
       return null;
     }
+  }
+
+  // the same, waited for no longer than `slow`: then the answer with the profile of `other` instead, marked standIn,
+  // while the first is waited for to its end and kept in `file`. null when the BRouter here cannot answer
+  async function hereInTime(waypoints, query, other, file) {
+    let first = late.get(file);
+    if (!first) {
+      first = here(waypoints, query);
+      late.set(file, first);
+      first.then(answer => { if (late.get(file) === first) late.delete(file); return answer; });
+    }
+    let timer;
+    const answer = await Promise.race([first, new Promise(done => { timer = setTimeout(done, slow, undefined); })]);
+    clearTimeout(timer);
+    if (answer !== undefined) return answer;
+    first.then(a => { if (a) try { keep(file, a); } catch (e) { log(`[route] ${e.message}`); } });
+    const instead = await ask(query.replace(/profile=[^&]+/, `profile=${PROFILES[other]}`));
+    return instead && { ...instead, standIn: other };
   }
 
   // one request at a time, spaced
@@ -219,6 +268,13 @@ function create({ getJSON = fetchJSON, dataDir, userAgent, spacing = SPACING_MS,
     fs.renameSync(tmp, file);
   }
 
+  // BRouter's answer -> { pts, ways }, kept in the cache file
+  function keep(file, answer) {
+    const pts = fromGeoJSON(answer), ways = waysOf(answer, distances(pts));
+    writeJSON(file, ways ? { pts, ways } : pts);
+    return { pts, ways };
+  }
+
   async function plan(waypoints, sport, opts = {}) {
     if (!Object.hasOwn(PROFILES, sport)) throw fail(400, `sport must be one of ${Object.keys(PROFILES).join(', ')}`);
     if (!Array.isArray(waypoints) || waypoints.length < 2 || waypoints.length > MAX_WAYPOINTS || !waypoints.every(isPoint)) {
@@ -232,8 +288,9 @@ function create({ getJSON = fetchJSON, dataDir, userAgent, spacing = SPACING_MS,
     const file = path.join(cacheDir, crypto.createHash('sha1').update(url).digest('hex') + '.json');
     const kept = readJSON(file);  // the points alone (as they were kept before), or { pts, ways }
     let pts = Array.isArray(kept) ? kept : kept && kept.pts, ways = kept && !Array.isArray(kept) ? kept.ways : undefined;
+    let standIn;
     if (!pts) {
-      let answer = local ? await here(waypoints, query) : null;
+      let answer = !local ? null : STAND_IN[sport] ? await hereInTime(waypoints, query, STAND_IN[sport], file) : await here(waypoints, query);
       if (!answer) {
         asked++;
         try {
@@ -243,11 +300,13 @@ function create({ getJSON = fetchJSON, dataDir, userAgent, spacing = SPACING_MS,
           answer = await throttled(url);  // the server was busy and gave up: once more
         }
       }
-      pts = fromGeoJSON(answer);
-      ways = waysOf(answer, distances(pts));
-      writeJSON(file, ways ? { pts, ways } : pts);
+      if (answer.standIn) {  // not kept: the real one is on its way
+        standIn = answer.standIn;
+        pts = fromGeoJSON(answer);
+        ways = waysOf(answer, distances(pts));
+      } else ({ pts, ways } = keep(file, answer));
     }
-    return withWays({ sport, pts, km: distances(pts), ...climbing(pts) }, ways);
+    return withWays({ sport, pts, km: distances(pts), ...climbing(pts), ...(standIn ? { stand_in: standIn } : {}) }, ways);
   }
 
   // --- saved routes ---
@@ -301,4 +360,4 @@ function create({ getJSON = fetchJSON, dataDir, userAgent, spacing = SPACING_MS,
   return { plan, list, get, save, remove, asked: () => asked };
 }
 
-module.exports = { create, PROFILES, metres, distances, climbing, wayOf, summarise };
+module.exports = { create, fetchJSON, PROFILES, metres, distances, climbing, wayOf, summarise };

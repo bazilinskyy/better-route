@@ -51,7 +51,9 @@
 
   function card(briefing, p) {
     const head = p.n === briefing.headline, line = (textContent, className) => BR.el('small', { textContent, ...(className ? { className } : {}) });
-    const start = p.local && `Start ${p.local.slice(11)}${p.window.from !== p.window.to ? `, ${p.window.from} to ${p.window.to} is as good` : ''}`;
+    // a pick that does not fit the day has a least bad start, not a good one (one made before this said has no fits)
+    const start = p.local && (p.fits === false ? `At best a start at ${p.local.slice(11)}`
+      : `Start ${p.local.slice(11)}${p.window.from !== p.window.to ? `, ${p.window.from} to ${p.window.to} is as good` : ''}`);
     const facts = [SPORTS[p.sport], `${Math.round(p.km)} km`, `${p.gain} m up`, `about ${BR.hours(p.hours * 3600)}`, p.kind === 'saved' ? 'saved route' : 'new'];
     const score = p.score === null ? '' : `${Math.round(p.score * 100)}/100`;
     const button = BR.el('button', { type: 'button', textContent: 'Open', ariaLabel: `Open ${p.name}` });

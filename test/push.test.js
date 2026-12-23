@@ -253,3 +253,38 @@ test('worker: signing out tells the server and ends the subscription', async () 
   await off.fire('fetch', out);
   assert.deepStrictEqual(off.done, [`GET ${ROOT}logout`]);
 });
+
+test('a device gets messages as long as its login lasts; one of this computer always', async t => {
+  const { dataDir, asked, logs, clock, file } = setup(t);
+  const gone = new Set(), at = name => `https://web.push.apple.com/${name}`, DAY = 86400e3;
+  const fetch = async (url, options) => { asked.push({ url, ...options }); return new Response(null, { status: 201 }); };
+  const push = pushes.create({ dataDir, contact: CONTACT, known: by => !gone.has(by), fetch, now: () => clock.at, log: line => logs.push(line) });
+  const stored = () => JSON.parse(fs.readFileSync(file('devices.json'), 'utf8'));
+  push.add(device(at('here')));
+  push.add(device(at('phone')), { by: 'one', until: clock.at + 30 * DAY });
+  push.add(device(at('tablet')), { by: 'two', until: clock.at + 10 * DAY, more: 'dropped' });
+  push.add(device(at('odd')), { by: 'not a name!', until: 'never' });  // a login that cannot be read: none
+  assert.deepStrictEqual(Object.keys(stored()[1]), ['endpoint', 'keys', 'by', 'until']);
+  assert.deepStrictEqual(Object.keys(stored()[2]), ['endpoint', 'keys', 'by', 'until']);
+  assert.deepStrictEqual(await push.send({ title: 'a' }), { sent: 4, gone: 0, failed: 0 });
+
+  // a visit sends the device again: its login lasts longer
+  clock.at += 9 * DAY;
+  push.add({ endpoint: at('tablet'), keys: stored()[2].keys }, { by: 'two', until: clock.at + 30 * DAY });
+  clock.at += 2 * DAY;
+  assert.strictEqual(push.count(), 4);
+
+  // the login runs out
+  clock.at += 20 * DAY;
+  asked.length = 0;
+  assert.deepStrictEqual(await push.send({ title: 'b' }), { sent: 3, gone: 0, failed: 0 });
+  assert.deepStrictEqual(asked.map(a => a.url).sort(), [at('here'), at('odd'), at('tablet')]);
+  assert.deepStrictEqual(stored().map(d => d.endpoint).sort(), [at('here'), at('odd'), at('tablet')]);
+  assert.ok(logs.some(l => /1 device\(s\) taken off: the login ended/.test(l)));
+  assert.strictEqual(fs.statSync(file('devices.json')).mode & 0o777, 0o600);
+
+  // the password is taken away
+  gone.add('two');
+  assert.strictEqual(push.count(), 2);
+  assert.deepStrictEqual(stored().map(d => d.endpoint).sort(), [at('here'), at('odd')]);
+});

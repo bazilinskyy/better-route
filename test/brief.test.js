@@ -158,3 +158,36 @@ test('a search of your own is waited for; after five minutes the sport is skippe
   assert.strictEqual((await brief.status()).briefing.notes.length, 2);
   assert.deepStrictEqual(fs.readdirSync(path.join(dir, 'briefing')).sort(), ['2026-07-10.json', '2026-07-14.json']);
 });
+
+test('a new route that was only opened is not one of your saved routes; changed or named, it is', async t => {
+  const line = { pts: [[46, 7, 500], [46.05, 7, 900]], km: [0, 5.6], gain: 400, loss: 0, sport: 'ride' };
+  const saved = [{ id: 'a', name: 'Test loop', ...line, pts: [[46, 7, 500], [46.02, 7, 600]] }];
+  const { brief, clock, dir } = setup(t, { route: { list: () => saved.map(({ id, auto }) => ({ id, auto })), get: id => saved.find(r => r.id === id) } });
+  const make = async at => { clock.now = Date.parse(at); await brief.tick(); return (await brief.status()).briefing.picks; };
+  const names = picks => picks.filter(p => p.kind === 'saved').map(p => p.name);
+  let picks = await make('2026-07-13T17:00:00Z');
+  assert.deepStrictEqual(names(picks), ['Test loop']);
+  assert.ok(picks.every(p => p.fits === true));
+
+  // opened from the briefing, and saved by the page as it is
+  const n = picks.find(p => p.kind === 'idea').n, idea = brief.idea('2026-07-14', n);
+  brief.idea('2026-07-14', n);
+  assert.strictEqual(JSON.parse(fs.readFileSync(path.join(dir, 'briefing', 'opened.json'), 'utf8')).length, 1);
+  saved.push({ id: 'b', name: 'Ride 5.6 km', auto: true, ...JSON.parse(JSON.stringify(idea)) });
+  saved.push({ id: 'c', name: 'Drawn by you', auto: true, ...line, pts: [[46, 7, 500], [46.01, 7.01, 520], [46.05, 7, 900]] });
+  assert.deepStrictEqual(names(await make('2026-07-14T17:00:00Z')), ['Test loop', 'Drawn by you']);
+
+  // given a name, it is yours
+  delete saved[1].auto;
+  saved[1].name = 'Kept';
+  assert.deepStrictEqual(names(await make('2026-07-15T17:00:00Z')).sort(), ['Drawn by you', 'Kept', 'Test loop']);
+});
+
+test('a pick that does not fit the day says so', () => {
+  const { fits } = require('../brief');
+  assert.strictEqual(fits(pick(0, 'saved', 0.6)), true);
+  assert.strictEqual(fits(pick(0, 'saved', 0.39)), false);
+  assert.strictEqual(fits(pick(0, 'saved', 0.9, { closed: ['Pass: closed'] })), false);
+  assert.strictEqual(fits(pick(0, 'saved', null)), false);
+  assert.strictEqual(fits(pick(0, 'idea', 0.9, { weather: 0.1 })), false);
+});
