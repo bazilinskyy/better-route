@@ -14,12 +14,22 @@ from anywhere else.
 - Plans a route by tapping waypoints on a map (Ride, Run or Trail). Drag, tap to remove, undo and clear.
 - Draws the elevation profile, with distance, climb, descent and gradient at the point you point at.
 - Shows the weather along the route on a strip under the profile: rain, temperature, wind against or behind you, and the dark hours.
-- Times the route from a start time, with breaks learned from your own tracks. The start time can be moved, and "Best start" looks through the next days.
+- Warns of snow likely on the ground and of thunderstorms along the route: from when, where you would be, and the latest start that gets you off the high part an hour before.
+- Times the route from a start time, with breaks learned from your own tracks. The start time can be moved, and "Best start" looks through the next days. It prefers a start that is off the high part before the storms.
 - Shows which parts of a route are new to you (roads and paths no recorded activity has passed).
-- Makes suggestions as a background job: loops or point-to-point routes from a chosen start, scored on weather, new roads, climbs and popularity, with the reasons.
+- Shows the surface of a planned route (paved, gravel, rough) in a band under the elevation profile, with the shares and the hardest hiking grade (T1 to T6).
+- Warns when a part of a route is closed on the day, with its name and dates, and draws it on the map. The closures are the seasonal ones in OpenStreetMap.
+- Shows drinking water, springs, food, huts, shelters and toilets along a route, and for rides bicycle repair and shops, as the "Water, food, huts" map layer.
+- Makes suggestions as a background job: loops or point-to-point routes from a chosen start, scored on weather, new roads, climbs and popularity, with the reasons. Routes over closed roads are left out and listed with the reason.
+- Checks its own predictions: each ride, run and trail run is compared with the time predicted before it, and the Pace tab shows how good the predictions were.
+- Plans the days of a trip: the Week tab says which saved route to do on which day, and when to start, by the weather.
 - Shows Cairn's famous climbs, signed cycling, mountain bike and hiking routes, and OpenStreetMap GPS traces as map layers.
 - Saves routes on the server under a name, and reopens them.
 - Exports a route as GPX or as a FIT course, and imports a GPX file.
+- Sends a route to Garmin Connect as a private course, if you switch that on.
+- Opens without a connection, with the last forecast, closures and places it received.
+
+The page has five tabs: Profile, Saved, Suggest, Pace and Week.
 
 ## How it works
 
@@ -38,16 +48,31 @@ from anywhere else.
   are one JSON file each in `data/routes/`. The page saves the route you are working on by itself, about two seconds
   after its last change, under a made-up name such as "Ride 42 km, 23 Dec 14:05" (marked "auto" in the Saved list).
   Typing a name and pressing Save makes it a named route. A named route is never overwritten by itself: changing
-  one makes a new automatic route.
+  one makes a new automatic route. The surface of each planned route comes from the OpenStreetMap tags that BRouter
+  returns, and is partly guessed where a tag is missing. Imported GPX files and routes planned before this have none.
 - `style.js`: your speed and breaks. It learns speed as a function of gradient from your timed rides (and a fixed
   curve for running and walking, which have no timed tracks yet), adds a slowdown for bends, for tiredness on
   climbs, and for the start and end of an outing, and places short and long breaks. `timeline()` gives the time at
   each point of a route. The model is kept in `data/style.json` and made again when Cairn's data changes.
-  `node style.js --report` prints its error on held-out activities.
+  `node style.js --report` prints its error on held-out activities, and the errors of the checks below by sport
+  and kind of route, only as totals. The model checks itself: each ride, run and trail run is predicted from the
+  activities before it and compared with what it took. The record is in `data/checks.json`, without names or
+  places. It takes about a minute to make the first time, in a separate thread, and a few seconds after a new
+  activity. Recent form corrects new predictions, for the moving and the total time apart. The correction is used
+  only where it has made past predictions better. A predicted time comes with a likely range. About two in three
+  past outings of that length fell inside such a range.
 - `wx.js`: the weather along a route. It samples points about every 5 km, reads the Open-Meteo hourly forecast
   at the time you reach each point, and splits the wind into head and cross parts against your direction.
   It uses the free Open-Meteo forecast, with no key. It asks at most one request every 1.1 seconds, in batches of
-  100 places, and caches each place's forecast for an hour in `data/cache/wx/`.
+  100 places, and caches each place's forecast for an hour in `data/cache/wx/`. It also warns of thunderstorms
+  along the route, and says where snow is likely on the ground, from the snow depth in the forecast and the heights
+  of the route. That is good to a few hundred metres of height.
+- `closed.js`: seasonal road closures from OpenStreetMap. It asks the public Overpass server by area and keeps the
+  answer for a month in `data/cache/closed/`. A road closed to cars in winter counts as closed for a bike too,
+  because nobody clears it. Within three weeks of a winter closure it says "check", as passes open and shut with
+  the snow. When Overpass does not answer, the page says that closed roads are not known.
+- `pois.js`: water, food and huts along the line of a route, from the public Overpass server. The places are cached
+  for 30 days in `data/cache/pois/`. When Overpass is busy the list can be incomplete.
 - `fresh.js`: new roads. It marks the map cells (about 27 m) that your past activities passed through, and reports
   the share of a route in unmarked cells and the stretches of new road. It uses only Node's built-in modules and
   keeps its cells in `data/`.
@@ -55,18 +80,25 @@ from anywhere else.
   waypoints for the course points. Import reads GPX from Garmin Connect, Strava, Komoot and RideWithGPS.
 - `fit.js`: FIT course files, written without a library, using Garmin's FIT profile. It also has a small reader
   for checking the files. Long routes are thinned to 40 course points or fewer, keeping the summits.
+- `garmin.js` and `garmin_upload.py`: sending a route to Garmin Connect as a private course. See Garmin below.
 - `suggest.js`: suggestions. It makes candidate loops and routes through famous climbs (from Cairn), through
   triangles towards the compass points, and through BRouter's alternatives, routes each with BRouter, and scores
   them. It takes a minute or two, because BRouter's public server is asked at most every 3 seconds. A search runs
   as a job: the start call answers at once with an id, and the page polls for progress. One job runs at a time.
+  Routes over closed roads are left out and listed with the reason.
 - `popular.js`: signed routes. It asks the public Overpass servers (`overpass-api.de` and a second mirror) for the
   signed cycling or hiking routes of an area, once a month per area, cached in `data/cache/popular/`. It is used
   to put the corners of suggested loops on real ways. If Overpass does not answer, the popularity part is simply left out.
 - `starts.js`: the clock. It turns times into the local day and time of the route's start, using Open-Meteo's
   offset for the start point, and finds the best start of each day.
+- `week.js`: the plan of a trip. It takes each route's best start per day (from `starts.js`) and its closed
+  stretches (from `closed.js`), and gives each day at most one route and each route at most one day, so that the
+  total weather score is highest. A route is never planned on a day when part of it is closed, and a day with
+  nothing good enough stays a rest day. If the forecast or the closed roads cannot be read, the page says what is not known.
 - `public/`: the page, plain scripts and CSS with no build step. Leaflet 1.9.4 comes from a CDN. The map uses
   OpenStreetMap tiles, OpenTopoMap, Waymarked Trails tiles (cycling, mountain bike and hiking networks, from the
   browser) and OpenStreetMap GPS trace tiles, each only when its layer is switched on.
+- `public/sw.js` and `public/offline.js`: the page without a connection. See the section below.
 
 ## It needs Cairn
 
@@ -103,6 +135,9 @@ The settings are in `default.config`. A file named `config` beside it overrides 
 | `hosts` | `[]` | Extra host names the server accepts, besides `localhost`, `127.0.0.1` and `[::1]`. |
 | `login_days` | `30` | How many days a login lasts after the last visit (at most 400). |
 | `cairn_url` | empty | The web address of your Cairn (http or https). When set, the page links to it. |
+| `garmin_upload` | `false` | Turns on "Send to Garmin Connect" (see Garmin). |
+| `garmin_token_dir` | `~/.garminconnect` | The folder of the saved Garmin Connect login token. |
+| `uv` | `~/.local/bin/uv` | The uv program that runs `garmin_upload.py`. |
 
 ## Run it as a service on a Mac
 
@@ -160,7 +195,7 @@ similar) needs it, even when the tunnel program runs on the same Mac.
 
 **How long a login lasts.** 30 days after the last visit (`login_days`). "Sign out" is at the bottom of the Saved
 panel; it also clears the route kept in that browser. Changing or removing a password
-and restarting ends the logins made with it, and leaves those made with the others.
+and restarting ends the logins made with it, and leaves those made with the others. Signing out also removes what the browser kept for use without a connection.
 
 **Limits on guessing.** 5 wrong passwords from one address, or 30 in all, within 15 minutes block further tries for 15
 minutes. 20 wrong passwords in all within a day lock new logins from elsewhere until those are a day old. The
@@ -175,6 +210,15 @@ curl -X POST http://127.0.0.1:2275/routes/login/unlock
 ```
 
 Sign-ins, wrong passwords and blocks are written to the log.
+
+## Without a connection
+
+Without a connection the page still opens, with the map tiles you have looked at and the route you were on. It
+shows the last forecast, closures and places it received, and says from when they are. Drawing, forecasts, saving,
+export and Garmin need a connection. No map is downloaded ahead, as OpenStreetMap's tile policy does not allow it.
+
+This needs HTTPS or the computer itself. Signing out removes what the phone kept. You can add the page to a
+phone's home screen; the icons are the only files served without the password, apart from the login page's style.
 
 ## API
 
@@ -193,15 +237,21 @@ All routes are under `/routes/api/`. Answers are JSON, except the exports.
 | GET `/climbs` | Lists Cairn's climbs, with their links. |
 | GET `/places` | Lists the stays of the current and coming trips. |
 | GET `/style/:sport` | Describes the speed model for a sport. |
+| GET `/checks` | How past predictions compared with reality, per sport, and the last 30 activities. |
 | POST `/weather` | Weather along a route from a start time, with the timeline and breaks. |
 | POST `/best` | The best start time of each of the coming days (up to 7). |
 | POST `/novelty` | The share of a route on roads or paths you have not used, and the new stretches. |
+| POST `/closures` | The closed stretches of a route on a day. |
+| POST `/pois` | The water, food, huts and other places along a route. |
 | POST `/export` | A GPX or FIT file of a route, with course points and breaks. |
 | POST `/import` | Reads the text of a GPX file into a route. |
+| POST `/garmin` | Saves a route to Garmin Connect as a private course (needs `garmin_upload`). |
 | POST `/suggestions` | Starts a suggestion search (a job). Answers with its id. |
 | GET `/suggestions/:id` | The progress and the results so far of a search. |
 | GET `/suggestions/:id/:n` | Result number `n` of a search. |
 | DELETE `/suggestions/:id` | Stops a search with the results it has. |
+| POST `/week/route` | One route's best start and closures per day. |
+| POST `/week` | The assignment of routes to days. |
 
 Without a login, a request from another machine gets status 401 with the header `X-Better-Route-Login: 1`.
 
@@ -209,16 +259,25 @@ A route in a request can be given by its key, as a route `{ sport, pts }`, or by
 
 ## Garmin
 
-The Forerunner 955 (and other Garmin devices that take courses) can get a route in three ways:
+The Forerunner 955 (and other Garmin devices that take courses) can get a route in four ways:
 
 - Export the route as GPX or as a FIT course from the page. Import the file into Garmin Connect as a course.
 - Export a FIT course and copy it over USB to the watch's `GARMIN/NewFiles` folder.
 - Export a GPX file and import it in Garmin Connect the same way.
+- Send it to Garmin Connect from the page, and send it to the watch from there. See below.
 
-A FIT course carries the summits of the route as course points, and the breaks when a start time is given.
+A FIT course carries the summits of the route as course points, and the breaks when a start time is given. An
+export made while the "Water, food, huts" layer is on adds the huts, water and a few food places as course points.
 
 GPX files from other sites (Garmin Connect, Strava, Komoot, RideWithGPS) can be imported on the page, or by the
 import call of the API. Only GPX can be imported; FIT files cannot be read back into the page.
+
+**Send to Garmin Connect.** The button saves the route as a private course in your Garmin Connect account. Then
+send it to the watch from there and sync. It is off by default: set `"garmin_upload": true` in `config`
+(`garmin_token_dir` and `uv` say where the token and uv are). It uses only a saved Garmin Connect login token and
+never asks for your password. The token is made once by a Garmin Connect login elsewhere; when it expires, sign in
+again. It sends one course at a time, at most one every 10 seconds and 20 a day. It relies on the unofficial
+python-garminconnect library, so it can stop working when Garmin changes its service; the GPX and FIT downloads still work.
 
 ## Tests
 
@@ -235,8 +294,12 @@ data, tracks, saved routes and caches. The repository holds no personal data: it
 - New-road detection works on map cells of about 27 m. Two roads closer than a cell count as one.
 - The running and trail models are weaker than the riding model. There are no timed tracks of runs or trail runs
   yet, so running uses fixed curves, and trail running uses the curve of runs and hilly hikes.
-- There is no road-closure, snow or avalanche data. The weather is a forecast and says nothing about the road itself.
+- Closed roads come from OpenStreetMap tags. A road without a closure tag looks open, the dates are the usual
+  ones, and there is no avalanche data. Check the road's own site before you go.
+- Snow on the ground is an estimate from the forecast's snow depth and your route's heights. It is good to a few hundred metres of height.
+- Surfaces come from OpenStreetMap tags and are partly guessed where a tag is missing. Imported GPX files and older routes have none.
+- The weather is a forecast and says nothing about the road itself.
 - Suggestions use BRouter's public server and Overpass, and take a minute or two. They can be slow or fail when those servers are busy.
+- Closed roads and places also use Overpass. When it does not answer, the page says closed roads are not known, and the places list can be incomplete.
 - Routing is by BRouter's profiles only. better-route has no routing engine of its own.
-- There is no direct upload to Garmin Connect. Routes go to the watch through GPX or FIT files, as above.
 - There are no accounts: everyone who signs in sees and changes the same routes, whichever password they used.
