@@ -10,8 +10,13 @@
 // How much longer the roads are than the straight lines is learned from each answer, so later candidates fit better.
 //
 // A route's score is { total, weather, novelty, climbs, popularity, why }, each 0..1 or null when unknown (left out of
-// the total then). The total is the weighted mean, times how well the size is what was asked, and less for a route
-// high up in the cold months: a dry day does not open a pass that is closed for the winter.
+// the total then). The total is the weighted mean, times how well the size is what was asked, and less for lying snow
+// (SNOW), which a dry day does not clear.
+//
+// Closed roads (closed.js): a climb whose road is closed on all the days asked for is not even routed, and a route with
+// a closed stretch on all of them is not a result; both are told apart, in view().left, with the reason. When it is
+// closed on some of the days, only the others are looked at. When the closures or the snow cannot be known, a route
+// high up in the cold months gets a warning and is worth SNOWED.
 //
 // It takes a minute or two (BRouter's public server is asked every PAUSE_MS at most), so it is a job: start() answers
 // at once with its id, job() tells the progress and the results so far, stop() ends it with what it has. One job runs
@@ -24,7 +29,10 @@ const { distances, climbing } = require('./route');
 const WEIGHTS = { weather: 0.4, climbs: 0.3, novelty: 0.22, popularity: 0.08 };
 const FAME = 0.7;               // of the climbs' part: how famous; the rest is how much is climbed
 const MISFIT = 0.25;            // what is left of the total when the size is quite wrong
-const SNOWED = 0.7;             // and when the route goes high in the cold months, as nothing here knows which roads are closed
+const SNOW = { deep: 0.6, likely: 0.85, possible: 0.95 };  // with snow on the ground on SNOW_KM or more
+const SNOW_KM = 1;
+const LEFT_KEPT = 8;            // left out routes and climbs that are told
+const SNOWED = 0.7;             // and when the route goes high in the cold months and closures or snow are not known
 const SNOW_M = { ride: 1800, run: 1800, trail: 1800 };  // from this height, away from the tropics (SNOW_LAT)
 const SNOW_LAT = 35;
 const SNOW_MONTHS = { north: [11, 12, 1, 2, 3, 4, 5], south: [5, 6, 7, 8, 9, 10, 11] };
@@ -92,7 +100,7 @@ function cutSpurs(route, via) {
     from = Math.min(at + 1, pts.length - 2);
     return v;
   });
-  return pts === route.pts ? { route, via } : { route: { ...route, pts, km: distances(pts), ...climbing(pts) }, via: moved };
+  return pts === route.pts ? { route, via } : { route: { ...route, pts, km: distances(pts), ...climbing(pts), ways: undefined, surfaces: undefined }, via: moved }  // the way types no longer fit the shortened line;
 }
 
 // the climbs a route goes over: [{ i (the point nearest the summit), climb }], in the order of the route
@@ -150,7 +158,7 @@ function weatherWhy(wx, best, offset) {
   return out.slice(0, 4);
 }
 
-function create({ route, style, wx, fresh, cairn, popular = null, pause = PAUSE_MS, now = () => Date.now(), log = console.log }) {
+function create({ route, style, wx, fresh, cairn, popular = null, closed = null, pause = PAUSE_MS, now = () => Date.now(), log = console.log }) {
   const jobs = new Map(), when = starts.create({ wx, style, now });
 
   // --- what is asked ---
@@ -258,7 +266,8 @@ function create({ route, style, wx, fresh, cairn, popular = null, pause = PAUSE_
     return gains.length < 8 ? null : { usual: gains[Math.floor(gains.length * 0.9)], most: gains[gains.length - 1] };
   }
 
-  async function score(r, q, asked, net, offset) {
+  // days: those of q.days on which nothing on the route is closed; shut: what closed.js says of the first
+  async function score(r, q, asked, net, offset, days, shut) {
     const why = [], length = r.km[r.km.length - 1], on = climbsOn(r, cairn.climbs().filter(c => q.sport !== 'ride' || !c.peak));
     const duration = style.duration(r);
 
@@ -275,22 +284,33 @@ function create({ route, style, wx, fresh, cairn, popular = null, pause = PAUSE_
     } else if (r.gain / length > 10) why.push(`${number(r.gain)} m up`);
 
     // the weather at the best start of the days asked for; not known is not bad
-    let best = null, weather = null;
+    let best = null, weather = null, snow = null;
     try {
-      const list = await when.perDay(r, q.days, offset);
+      const list = await when.perDay(r, days, offset);
       best = list.filter(b => b.score !== null).sort((a, b) => b.score - a.score || a.start - b.start)[0] || null;
       if (best) {
         weather = best.score;
         why.push(...weatherWhy(await wx.along(r, style.timeline(r, best.start)), best, offset));
+        snow = wx.hazards ? (await wx.hazards(r, style.timelineFor(r), best.start)).snow : null;
       } else why.push(list.length ? 'no forecast that far ahead' : 'too late to start on that day');
     } catch (e) {
       log(`[suggest] weather: ${e.message}`);
       why.push('the forecast could not be read');
     }
 
-    const day = best ? best.day : q.days[0], high = Math.max(...r.pts.map(p => p[2] || 0)), lat = q.start[0];
-    const snowed = Math.abs(lat) >= SNOW_LAT && high >= SNOW_M[q.sport] && SNOW_MONTHS[lat > 0 ? 'north' : 'south'].includes(+day.slice(5, 7));
+    const day = best ? best.day : days[0], high = Math.max(...r.pts.map(p => p[2] || 0)), lat = q.start[0];
+    const blind = !snow || (q.sport === 'ride' && !(shut && shut.known === true));
+    const snowed = blind && Math.abs(lat) >= SNOW_LAT && high >= SNOW_M[q.sport] && SNOW_MONTHS[lat > 0 ? 'north' : 'south'].includes(+day.slice(5, 7));
     if (snowed) why.push(`up to ${number(high)} m in the cold months: check for snow${q.sport === 'ride' ? ' and closed roads' : ''}`);
+    let ground = snowed ? SNOWED : 1;
+    if (snow) {
+      const lies = snow.deepKm >= SNOW_KM ? 'deep' : snow.likelyKm >= SNOW_KM ? 'likely' : snow.likelyKm + snow.possibleKm >= SNOW_KM ? 'possible' : null;
+      if (lies) ground = Math.min(ground, SNOW[lies]);
+      if (lies === 'deep' && q.sport === 'ride' && high >= SNOW_M.ride && shut && shut.known === true && !shut.stretches.length) why.push(`up to ${number(high)} m in snow: no closure is tagged there, but check that the road is open`);
+      if (lies === 'possible') why.push(`snow possible on the ground for ${Math.round(snow.likelyKm + snow.possibleKm)} km`);
+      else if (lies && !why.some(t => /^snow likely/.test(t))) why.push(`snow likely on the ground for ${Math.round(snow.likelyKm)} km`);
+    }
+    for (const s of ((shut && shut.stretches) || []).filter(x => x.level !== 'closed').slice(0, 2)) why.push(s.text);
 
     let novelty = null;
     try {
@@ -312,7 +332,7 @@ function create({ route, style, wx, fresh, cairn, popular = null, pause = PAUSE_
     const r2 = v => (Number.isFinite(v) ? Math.round(v * 100) / 100 : null);
     return {
       best: best && { start: best.start, local: best.local }, length, duration, ratio, on,
-      score: { total: r2(mean * (MISFIT + (1 - MISFIT) * fit) * (snowed ? SNOWED : 1)), weather: r2(weather), novelty: r2(novelty), climbs: r2(climbs), popularity: r2(popularity), why }
+      score: { total: r2(mean * (MISFIT + (1 - MISFIT) * fit) * ground), weather: r2(weather), novelty: r2(novelty), climbs: r2(climbs), popularity: r2(popularity), why }
     };
   }
 
@@ -338,6 +358,16 @@ function create({ route, style, wx, fresh, cairn, popular = null, pause = PAUSE_
 
     let factor = DETOUR[q.sport], lastAsk = 0, seq = 0;
     const seen = [], failures = [];
+
+    // what is left out for a closed road, once for each reason; its climbs are not tried again
+    const barred = new Set();
+    function leave(name, reasons, climbs = []) {
+      climbs.forEach(id => barred.add(id));
+      const key = t => t.split(/,? and |, /).sort().join();  // the same passes the other way round
+      const why = reasons.filter((t, i) => reasons.findIndex(o => key(o) === key(t)) === i && !job.left.some(l => l.why.some(o => key(o) === key(t))));
+      if (why.length) job.left.push({ name, why });
+    }
+    const closures = async (f, what) => { try { return closed && await f(); } catch (e) { log(`[suggest] ${what}: ${e.message}`); return null; } };
 
     async function attempt(c, alternative = 0) {
       if (stopped() || job.requests >= MAX_REQUESTS) return null;
@@ -368,9 +398,18 @@ function create({ route, style, wx, fresh, cairn, popular = null, pause = PAUSE_
       const cells = cellsOf(r);
       if (seen.some(s => overlap(s, cells) > SAME)) return { r, length };
       seen.push(cells);
+      if (closed) tell(`Closed roads: ${c.name}`);
+      const shutOn = await closures(() => closed.along(r), 'closed roads'), byDay = q.days.map(day => ({ day, shut: shutOn && shutOn(day) }));
+      if (stopped()) return null;
+      const open = byDay.filter(d => !d.shut || !d.shut.stretches.some(s => s.level === 'closed'));
+      if (!open.length) {
+        const bad = byDay[0].shut.stretches.filter(s => s.level === 'closed');
+        leave(c.name, bad.map(s => s.short), climbsOn(r, cairn.climbs()).filter(x => bad.some(s => x.i >= s.i && x.i <= s.j)).map(x => x.climb.id));
+        return { r, length };
+      }
       tell(`Weather: ${c.name}`);
       let s;
-      try { s = await score(r, q, asked, net, offset); } catch (e) { failures.push(e.message); log(`[suggest] score: ${e.message}`); return null; }
+      try { s = await score(r, q, asked, net, offset, open.map(d => d.day), open[0].shut); } catch (e) { failures.push(e.message); log(`[suggest] score: ${e.message}`); return null; }
       const own = s.on.filter(x => (x.climb.links || 0) >= KNOWN).sort((a, b) => b.climb.links - a.climb.links).slice(0, 2).sort((a, b) => a.i - b.i);
       const name = c.kind !== 'climb' && own.length ? `${c.name} over ${own.map(x => x.climb.name).join(' and ')}` : c.name;
       const found = {
@@ -385,9 +424,26 @@ function create({ route, style, wx, fresh, cairn, popular = null, pause = PAUSE_
     if (q.to) await attempt({ kind: 'direct', name: 'The direct way', via: [], line: straight });
     if (size === null) size = straight * factor * 1.15;  // the direct way could not be routed
     const pool = climbPool(q, size), used = new Map();
-    const nextClimb = () => {
+    const checked = new Set();
+    async function nextClimb() {
+      for (;;) {
+        const c = pickClimb();
+        if (!c || !closed || q.sport !== 'ride') return c;
+        // is the road shut at the top itself? Then BRouter need not be asked
+        for (const climb of cairn.climbs().filter(x => c.climbs.includes(x.id) && !checked.has(x.id))) {
+          if (stopped()) return null;
+          checked.add(climb.id);
+          tell(`Closed roads: ${climb.name}`);
+          const at = await closures(() => closed.at([climb.lat, climb.lon], q.sport), 'closed roads'), why = at ? q.days.map(at) : [null];
+          if (why.every(Boolean)) leave(climb.name, [`${climb.name}, ${why[0]}`], [climb.id]);
+        }
+        if (!c.climbs.some(id => barred.has(id))) return c;
+      }
+    }
+    const pickClimb = () => {
       let best = null;
       for (const c of pool) {
+        if (c.climbs.some(id => barred.has(id))) continue;
         const worth = (0.3 + c.fame) * fits(c.line * factor / size) * 0.55 ** c.climbs.reduce((s, id) => s + (used.get(id) || 0), 0);
         if (!c.done && worth > 0.05 && (!best || worth > best.worth)) best = { c, worth };
       }
@@ -414,23 +470,23 @@ function create({ route, style, wx, fresh, cairn, popular = null, pause = PAUSE_
 
     // three climbs, then two other ways, and so on; the last request is for an alternative of the best loop
     for (let turn = 0; !stopped() && job.requests < MAX_REQUESTS - 1 && job.found.length < ENOUGH; turn++) {
-      const climb = turn % 5 < 3 ? nextClimb() : null;
+      const climb = turn % 5 < 3 ? await nextClimb() : null;
       if (climb) await attempt(climb);
       else if (await nextWay() === false) {
-        const c = nextClimb();
+        const c = await nextClimb();
         if (!c) break;
         await attempt(c);
       }
     }
     const top = job.found[0];
     if (!stopped() && top && !q.to) await attempt({ kind: 'climb', name: `${top.name}, another way`, via: top.waypoints.slice(1, -1), line: 0 }, 1);
-    if (!job.found.length && !stopped()) throw fail(502, failures.length ? `no route found (${failures[failures.length - 1]})` : 'no route found from there');
+    if (!job.found.length && !stopped() && !job.left.length) throw fail(502, failures.length ? `no route found (${failures[failures.length - 1]})` : 'no route found from there');
   }
 
   function start(input) {
     const q = check(input);
     for (const j of jobs.values()) stop(j.id);
-    const job = { id: crypto.randomBytes(8).toString('hex'), q, state: 'running', step: 'Starting', requests: 0, found: [], error: null, began: now(), wake: null };
+    const job = { id: crypto.randomBytes(8).toString('hex'), q, state: 'running', step: 'Starting', requests: 0, found: [], left: [], error: null, began: now(), wake: null };
     jobs.set(job.id, job);
     while (jobs.size > JOBS_KEPT) jobs.delete(jobs.keys().next().value);
     job.done = run(job).then(() => { if (job.state === 'running') job.state = 'done'; }, e => {
@@ -445,7 +501,7 @@ function create({ route, style, wx, fresh, cairn, popular = null, pause = PAUSE_
     const j = jobs.get(id);
     if (!j) return null;
     return { id: j.id, state: j.state, step: j.step, requests: j.requests, of: MAX_REQUESTS, seconds: j.seconds ?? null, error: j.error,
-      results: j.found.slice(0, KEEP).map(({ route: _r, ...f }) => f) };
+      left: j.left.slice(0, LEFT_KEPT), results: j.found.slice(0, KEEP).map(({ route: _r, ...f }) => f) };
   }
 
   // one result whole, as the page loads a route

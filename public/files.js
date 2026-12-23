@@ -22,7 +22,7 @@
   async function save(format) {
     say.textContent = '';
     try {
-      const { blob, name } = await BR.routeCall('export', { format, name: BR.name || 'Route', local: BR.local() }, fetchFile);
+      const { blob, name } = await BR.routeCall('export', { format, name: BR.name || 'Route', local: BR.local(), pois: Boolean(BR.placesOn && BR.placesOn()) }, fetchFile);
       const file = new File([blob], name, { type: blob.type });
       if (matchMedia('(pointer: coarse)').matches && navigator.canShare && navigator.canShare({ files: [file] })) {
         try { await navigator.share({ files: [file] }); return; } catch (e) { if (e.name === 'AbortError') return; }  // else: as a download
@@ -35,6 +35,28 @@
   const asGpx = button('GPX'), asFit = button('FIT course'), other = button('Another way');
   asGpx.addEventListener('click', () => save('gpx'));
   asFit.addEventListener('click', () => save('fit'));
+
+  // straight into Garmin Connect, when the server says it can (config "garmin_upload")
+  const toGarmin = button('Send to Garmin Connect'), sent = BR.el('p', { className: 'note' });
+  toGarmin.hidden = true;
+  let sending = false;
+  BR.api('config').then(c => { toGarmin.hidden = !c.garmin; }).catch(() => { /* no button */ });
+  toGarmin.addEventListener('click', async () => {
+    sending = true;
+    toGarmin.textContent = 'Sending...';
+    say.textContent = '';
+    sent.replaceChildren();
+    buttons();
+    try {
+      const { name, url } = await BR.routeCall('garmin', { name: BR.name || 'Route', local: BR.local(), pois: Boolean(BR.placesOn && BR.placesOn()) });
+      sent.append(`Sent: ${name}. `);
+      if (url && url.startsWith('https://connect.garmin.com/')) sent.append(BR.el('a', { href: url, target: '_blank', rel: 'noopener noreferrer', textContent: 'Open in Garmin Connect' }), '. ');
+      sent.append('Send it to your watch there, then sync the watch.');
+    } catch (e) { sent.textContent = e.message; }
+    sending = false;
+    toGarmin.textContent = 'Send to Garmin Connect';
+    buttons();
+  });
 
   let alternative = 0, of = null;
   other.addEventListener('click', async () => {
@@ -54,10 +76,11 @@
   function buttons() {
     const none = !BR.route || BR.stale;
     asGpx.disabled = asFit.disabled = none;
+    toGarmin.disabled = none || sending;
     other.disabled = none || BR.waypoints.length < 2;
     tools.hidden = !BR.route;
   }
-  tools.append(BR.el('div', { className: 'row' }, asGpx, asFit, other), say);
+  tools.append(BR.el('div', { className: 'row' }, asGpx, asFit, toGarmin, other), say, sent);
   document.addEventListener('routechange', buttons);
 
   // --- in ---

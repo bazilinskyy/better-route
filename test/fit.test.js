@@ -98,3 +98,9 @@ test('a damaged file and bad input are refused', () => {
   assert.throws(() => fit.course({ sport: 'ride', pts: [[1, 2, 3]] }), /two points/);
   assert.throws(() => fit.course(make(10), { points: [{ i: 99 }] }), /no route point/);
 });
+
+test('water, food and shelter course points have their FIT types', () => {
+  const pts = [[45, 6, 500], [45.01, 6, 510], [45.02, 6, 520]];
+  const file = fit.course({ sport: 'trail', pts }, { points: ['water', 'food', 'shelter'].map((type, i) => ({ i, name: type, type })) });
+  assert.deepStrictEqual(fit.decode(file).messages.filter(m => m.num === 32).map(m => m.fields[5]), [3, 4, 36]);
+});

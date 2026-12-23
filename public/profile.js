@@ -2,13 +2,45 @@
 // The elevation profile (a canvas) and the summary line above it: distance, climb and descent. Pointing at or touching
 // the profile shows distance, height and gradient there and moves the dot on the map (BR.hover -> "routehover"). The
 // weather strip below it (weather.js) lies on the same axis: BR.axis, and BR.scrub makes a canvas answer to pointing.
+// When the route knows its ways (route.js), a band under the profile shows the surface, and a line below says it in
+// words, with a warning about what the sport does not like.
 
 (() => {
   const canvas = document.getElementById('profile-canvas'), readout = document.getElementById('profile-readout');
   const summary = document.getElementById('summary');
-  const PAD = { left: 40, right: 8, top: 20, bottom: 20 };
+  const PAD = { left: 40, right: 8, top: 20, bottom: 22 };
   let at = null;  // the point pointed at
   BR.axis = PAD;
+  const SURFACE = { paved: 'paved', gravel: 'gravel', rough: 'rough ground', unknown: 'surface unknown' };
+  const KIND = { main: 'main road', road: 'road', quiet: 'quiet road', cycleway: 'cycleway', track: 'track', path: 'path', steps: 'steps', ferry: 'ferry' };
+  const told = BR.el('div', { id: 'ways-note' });
+  document.getElementById('profile').after(told);
+
+  // the route's ways, when they are of this line (a suggestion with a spur cut off may carry those of the longer one)
+  const waysNow = () => {
+    const w = BR.route && BR.route.ways;
+    return w && w.length && Math.abs(w[w.length - 1].to - total()) < 0.03 ? w : null;
+  };
+
+  function say() {
+    const ways = waysNow(), s = ways && BR.route.surfaces;
+    told.replaceChildren();
+    if (!s) return;
+    const dist = km => `${km < 10 ? +km.toFixed(1) : Math.round(km)} km`;
+    const keys = Object.keys(SURFACE).filter(k => s.surface[k] >= 0.005).map(k => {
+      const e = BR.el('span', { className: `key ${k}`, textContent: `${Math.round(s.surface[k] * 100)}% ${SURFACE[k]}` });
+      return e;
+    });
+    const rest = [s.mainKm >= 0.1 && `${dist(s.mainKm)} on a main road`, s.sac && `hardest: T${s.sac} for ${dist(s.sacKm)}`].filter(Boolean);
+    told.append(BR.el('div', { className: 'legend' }, ...keys, rest.length ? BR.el('span', { textContent: rest.join(' · ') }) : null));
+    const { sport } = BR.route;
+    // a few metres of path are where a tapped point was joined to the road, not a rough stretch
+    const bad = ways.filter(w => (sport === 'ride' && (w.kind === 'steps' || (w.kind === 'path' && w.surface === 'rough' && w.to - w.from >= 0.03))) || (sport === 'trail' && w.sac >= 4));
+    if (!bad.length) return;
+    const km = bad.reduce((sum, w) => sum + w.to - w.from, 0);
+    const what = sport === 'ride' ? 'on steps or a rough path' : 'on alpine terrain (T4 or harder)';
+    told.append(BR.el('p', { className: 'warning', textContent: `Warning: ${km < 1 ? `${Math.max(10, Math.round(km * 100) * 10)} m` : dist(km)} ${what}, first at km ${bad[0].from.toFixed(1)}` }));
+  }
 
   const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
   const total = () => BR.route.km[BR.route.km.length - 1];
@@ -50,7 +82,7 @@
     g.textBaseline = 'alphabetic';
     g.textAlign = 'center';
     const xs = niceStep(len);
-    for (let k = 0; k <= len + 1e-9; k += xs) g.fillText(`${+k.toFixed(2)}${k ? '' : ' km'}`, Math.min(Math.max(x(k), PAD.left + 8), width - PAD.right - 8), height - 5);
+    for (let k = 0; k <= len + 1e-9; k += xs) g.fillText(`${+k.toFixed(2)}${k ? '' : ' km'}`, Math.min(Math.max(x(k), PAD.left + 8), width - PAD.right - 8), height - 4);
 
     g.beginPath();
     r.pts.forEach((p, i) => g[i ? 'lineTo' : 'moveTo'](x(r.km[i]), y(p[2] ?? lo)));
@@ -61,6 +93,11 @@
     g.lineTo(x(0), PAD.top + h);
     g.fillStyle = css('--fill');
     g.fill();
+
+    for (const s of waysNow() || []) {
+      g.fillStyle = css(`--${s.surface}`);
+      g.fillRect(x(s.from), PAD.top + h + 1, Math.max(0.5, x(s.to) - x(s.from)), 5);
+    }
 
     if (at !== null && r.pts[at]) {
       g.beginPath(); g.moveTo(x(r.km[at]), PAD.top); g.lineTo(x(r.km[at]), PAD.top + h);
@@ -97,8 +134,9 @@
     at = BR.route ? e.detail : null;
     if (at === null) readout.textContent = '';
     else {
-      const p = BR.route.pts[at], g = grade(at);
-      readout.textContent = [`${BR.route.km[at].toFixed(1)} km`, p[2] != null && `${Math.round(p[2])} m`, g !== null && `${g.toFixed(0)}%`].filter(Boolean).join(' · ');
+      const p = BR.route.pts[at], g = grade(at), w = (waysNow() || []).find(s => BR.route.km[at] <= s.to);
+      readout.textContent = [`${BR.route.km[at].toFixed(1)} km`, p[2] != null && `${Math.round(p[2])} m`, g !== null && `${g.toFixed(0)}%`,
+        w && `${KIND[w.kind]}, ${SURFACE[w.surface]}${w.sac ? `, T${w.sac}` : ''}`].filter(Boolean).join(' · ');
     }
     draw();
   });
@@ -109,6 +147,7 @@
     const r = BR.route;
     summary.textContent = r ? `${total().toFixed(1)} km · ${r.gain} m up · ${r.loss} m down${BR.stale ? ' (old route)' : ''}`
       : BR.waypoints.length === 1 ? 'Tap the map for the next point' : 'Tap the map to start a route';
+    say();
     draw();
   });
 

@@ -64,6 +64,16 @@ test('weather, best starts and new roads, by key after the first time', async t 
   assert.strictEqual((await ask('novelty', 'POST', { route: ROUTE })).json.share, 1);
 });
 
+test('closed stretches on the day of the start, and none known without the module', async t => {
+  const stretch = { from: 1, to: 2, i: 1, j: 2, name: 'Pass', level: 'closed', text: 'Pass: closed' };
+  const { ask } = await setup(t, { closed: { along: async () => day => ({ known: true, stretches: day === '2026-12-24' ? [stretch] : [] }) } });
+  const at = async local => (await ask('closures', 'POST', { route: ROUTE, local })).json;
+  assert.deepStrictEqual((await at('2026-12-24T08:30')).stretches, [stretch]);
+  assert.deepStrictEqual((await at('2026-07-14T08:30')).stretches, []);
+  assert.strictEqual((await ask('closures', 'POST', { route: ROUTE, local: 'noon' })).status, 400);
+  assert.strictEqual((await (await setup(t)).ask('closures', 'POST', { route: ROUTE, local: '2026-12-24T08:30' })).json.known, false);
+});
+
 test('what is wrong is said, with its status', async t => {
   const { ask } = await setup(t);
   const status = async (...a) => { const r = await ask(...a); assert.ok(r.json.error); return r.status; };
@@ -122,7 +132,7 @@ test('the page allows only its own scripts, and another host name is refused', a
 });
 
 test('the link to cairn: only a web address, and none by default', async t => {
-  assert.deepStrictEqual((await (await setup(t)).ask('config')).json, { cairn_url: '', signed_in: false });
+  assert.deepStrictEqual((await (await setup(t)).ask('config')).json, { cairn_url: '', signed_in: false, garmin: false });
   assert.strictEqual((await (await setup(t, { cairnUrl: 'https://cairn.example.com' })).ask('config')).json.cairn_url, 'https://cairn.example.com/');
   assert.strictEqual(webAddress('http://127.0.0.1:1234/x'), 'http://127.0.0.1:1234/x');
   for (const bad of ['javascript:alert(1)', 'cairn.example.com', '//cairn.example.com', 7]) assert.throws(() => webAddress(bad), /cairn_url/);
@@ -134,6 +144,12 @@ test('a change asked for by another site is refused', async t => {
   assert.strictEqual(await from('cross-site', 'DELETE'), 403);
   assert.strictEqual(await from('same-origin', 'DELETE'), 404);
   assert.strictEqual(await from('cross-site', 'GET'), 404);
+});
+
+test('how good the predictions were is passed on', async t => {
+  const checks = { ready: true, working: false, sports: {}, recent: [] };
+  const { ask } = await setup(t, { style: { checks: () => checks } });
+  assert.deepStrictEqual((await ask('checks')).json, checks);
 });
 
 // main() in a copy of the program, with a config and secret of its own; it must stop before it listens
@@ -162,4 +178,21 @@ test('it does not start open to other machines without a usable password', t => 
   assert.doesNotMatch(broken, /sesame/);
   assert.match(start({ login_days: 'x' }), /login_days/);
   assert.match(start({ cairn_url: 'javascript:1' }), /cairn_url/);
+});
+
+test('places along a route, and in an export when asked', async t => {
+  const places = [{ kind: 'water', name: 'Fountain', km: 3 }, { kind: 'hut', name: 'Refuge', km: 6 }, { kind: 'toilets', name: 'WC', km: 7 },
+    ...Array.from({ length: 60 }, (_, i) => ({ kind: 'food', name: `Cafe ${i}`, km: i / 6 }))];
+  let looked = 0;
+  const { ask } = await setup(t, { pois: { near: async () => { looked++; return { places, partial: false }; } } });
+  const found = await ask('pois', 'POST', { route: ROUTE });
+  assert.strictEqual(found.json.places.length, places.length);
+  assert.ok(found.json.key);
+  const types = async body => decode((await ask('export', 'POST', { route: ROUTE, format: 'fit', ...body })).buf).messages.filter(m => m.num === 32).map(m => m.fields[5]);
+  const without = await types({});
+  assert.strictEqual(looked, 1);
+  const withThem = await types({ pois: true });
+  assert.ok(withThem.includes(3) && withThem.includes(36));
+  assert.ok(withThem.filter(x => x === 4).length <= 8);
+  assert.ok(withThem.length > without.length && withThem.length <= 40);
 });

@@ -66,9 +66,9 @@
 
   const snapshot = () => ({
     generation, id: BR.savedId, waypoints: BR.waypoints, sport: BR.route.sport, pts: BR.route.pts,
-    km: BR.route.km[BR.route.km.length - 1], print: printNow()
+    km: BR.route.km[BR.route.km.length - 1], ways: BR.route.ways, print: printNow()
   });
-  const bodyOf = (s, more) => ({ sport: s.sport, waypoints: s.waypoints, pts: s.pts, ...more });
+  const bodyOf = (s, more) => ({ sport: s.sport, waypoints: s.waypoints, pts: s.pts, ways: s.ways, ...more });
   // the server's copy of a route, null when it is deleted
   const stored = id => BR.api(`routes/${id}`).catch(e => { if (e.status === 404) return null; throw e; });
 

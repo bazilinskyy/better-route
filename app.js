@@ -25,8 +25,11 @@ const { climbsOn } = require('./suggest');
 
 const ROUTES_KEPT = 40;
 const MAX_PTS = 50000;
+const CLOSURES_MS = 50e3;  // the page waits this long for closed roads; what comes later serves the next time it asks
 const BEST_DAYS = 7;
+const POIS_WAIT_MS = 50000;
 const MAX_POINTS = 40;  // course points in an export
+const FOOD_POINTS = 8;  // of them places to eat, at most
 
 const fail = (status, message) => Object.assign(new Error(message), { status });
 
@@ -49,7 +52,7 @@ function webAddress(text) {
 }
 
 // auth: from auth.js; without one, only this computer is answered
-function create({ cairn, route, style, wx, fresh, suggest, auth = auths.create(), cairnUrl = '', hosts = [], log = console.error, now = () => Date.now() }) {
+function create({ cairn, route, style, wx, fresh, suggest, pois = { near: async () => ({ places: [], partial: false }) }, auth = auths.create(), cairnUrl = '', hosts = [], closed = null, log = console.error, now = () => Date.now(), garmin = null }) {
   const home = webAddress(cairnUrl);
   const when = starts.create({ wx, style, now });
   const app = express();
@@ -130,7 +133,7 @@ function create({ cairn, route, style, wx, fresh, suggest, auth = auths.create()
     ok: true, cairn: { activities: cairn.activities().length, tracks: cairn.trackIds().length, climbs: cairn.climbs().length }
   }));
   // what the page shows beside the map: the link to cairn, and "Sign out" for who signed in (this computer did not)
-  api.get('/config', (req, res) => res.json({ cairn_url: home, signed_in: req.signedIn === true }));
+  api.get('/config', (req, res) => res.json({ cairn_url: home, signed_in: req.signedIn === true, garmin: Boolean(garmin && garmin.enabled) }));
   api.post('/plan', wrap(async (req, res) => {
     const { waypoints, sport, alternative } = req.body || {};
     res.json(keyed(await route.plan(waypoints, sport, { alternative })));
@@ -143,15 +146,24 @@ function create({ cairn, route, style, wx, fresh, suggest, auth = auths.create()
   api.get('/climbs', (_req, res) => res.json(cairn.climbs().map(({ id, name, country, lat, lon, ele, links }) => ({ id, name, country, lat, lon, ele, links }))));
   api.get('/places', (_req, res) => res.json(cairn.places()));
   api.get('/style/:sport', wrap((req, res) => res.json(style.describe(req.params.sport))));
+  api.get('/checks', wrap((_req, res) => res.json(style.checks())));  // the predictions of your past activities against what they took
 
   // the weather on a route from a start time (local: where the route starts), your times and breaks on it
   api.post('/weather', wrap(async (req, res) => {
     const r = routeOf(req.body), { offset, start } = await startOf(r, req.body.local), timeline = style.timeline(r, start);
     const samples = await wx.along(r, timeline), end = timeline.t[timeline.t.length - 1];
+    const hazards = wx.hazards ? await wx.hazards(r, style.timelineFor(r), start) : null;  // snow and thunderstorms
     res.json({
       key: r.key, offset, start, end, local: starts.local(start, offset), arrival: starts.local(end, offset), duration: style.duration(r),
-      timeline: { breaks: timeline.breaks }, wx: samples, summary: wx.summary(samples)
+      timeline: { breaks: timeline.breaks }, wx: samples, summary: wx.summary(samples), hazards
     });
+  }));
+
+  // the stretches of the route that are closed on the day of the start (closed.js); asked for by itself, as it can be slow
+  api.post('/closures', wrap(async (req, res) => {
+    const r = routeOf(req.body), day = String(req.body.local ?? '').slice(0, 10);
+    if (!starts.isDay(day)) throw fail(400, 'local must be a time as 2026-07-14T08:30');
+    res.json({ key: r.key, day, ...(closed ? (await closed.along(r, { within: CLOSURES_MS }))(day) : { known: false, stretches: [] }) });
   }));
 
   // the best start of each of the coming days
@@ -169,6 +181,33 @@ function create({ cairn, route, style, wx, fresh, suggest, auth = auths.create()
     res.json({ key: r.key, share, newKm, totalKm, stretches });
   }));
 
+  // water, huts and places to eat near the route (pois.js)
+  api.post('/pois', wrap(async (req, res) => {
+    const r = routeOf(req.body);
+    // Overpass can take minutes when it is busy, and a tunnel cuts a request off at about 100 s: answer after 50 s
+    // with "partial"; the lookup goes on and fills the cache, and the page asks again
+    let timer;
+    const looking = Promise.resolve(pois.near(r)).catch(e => { log(`[pois] ${e.message}`); return null; });
+    const got = await Promise.race([looking, new Promise(done => { timer = setTimeout(done, POIS_WAIT_MS, null); })]);
+    clearTimeout(timer);
+    res.json({ key: r.key, ...(got || { places: [], partial: true }) });
+  }));
+
+  // water, huts and food as course points, as many as there is room for: huts, then water, then a few places to eat,
+  // each kind spread along the route
+  async function addPlaces(r, points) {
+    const { places } = await pois.near(r, { patience: 0 });  // only what the map layer has looked up already
+    for (const [kind, type, most] of [['hut', 'shelter', MAX_POINTS], ['water', 'water', MAX_POINTS], ['food', 'food', FOOD_POINTS]]) {
+      const free = [];
+      for (const p of places.filter(p => p.kind === kind)) {
+        const i = r.km.findIndex(k => k >= p.km);
+        if (i >= 0 && !points.some(q => q.i === i) && !free.some(q => q.i === i)) free.push({ i, name: p.name, type });
+      }
+      const n = Math.max(0, Math.min(most, MAX_POINTS - points.length, free.length));
+      for (let j = 0; j < n; j++) points.push(free[Math.floor((j + 0.5) * free.length / n)]);
+    }
+  }
+
   // a GPX file or FIT course: the famous summits it passes are its course points, and with a start time the breaks too
   // (course() makes the file, for the download here and for anything else that needs one)
   async function course(body, format) {
@@ -183,6 +222,7 @@ function create({ cairn, route, style, wx, fresh, suggest, auth = auths.create()
       const i = r.km.findIndex(k => k >= b.km);
       if (i > 0 && !points.some(p => p.i === i)) points.push({ i, name: `Break ${b.minutes} min`, type: 'food' });
     }
+    if (body.pois === true) await addPlaces(r, points);
     points.sort((a, b) => a.i - b.i);
     return { name, data: format === 'gpx' ? Buffer.from(gpx.write(r, { name, timeline, points })) : fit.course(r, { name, timeline, points }) };
   }
@@ -190,6 +230,14 @@ function create({ cairn, route, style, wx, fresh, suggest, auth = auths.create()
     const format = (req.body || {}).format, { name, data } = await course(req.body, format);
     res.set({ 'Content-Type': format === 'gpx' ? 'application/gpx+xml' : 'application/vnd.ant.fit', 'Content-Disposition': `attachment; filename="${fileName(name)}.${format}"` });
     res.send(data);
+  }));
+
+  // the course into your Garmin Connect account (garmin.js), as GPX: the file its course import takes
+  api.post('/garmin', wrap(async (req, res) => {
+    if (!garmin || !garmin.enabled) return res.status(404).json({ error: 'not found' });
+    const { name, data } = await course(req.body, 'gpx'), sent = await garmin.upload(data, name);
+    if (!sent.ok) return res.status(sent.status || 502).json({ error: sent.error });
+    res.json({ ok: true, name, id: sent.id, url: sent.url });
   }));
 
   api.post('/import', wrap((req, res) => {
@@ -268,13 +316,21 @@ function main() {
   const wx = require('./wx').create({ dataDir, userAgent });
   const fresh = require('./fresh').create({ cairn, dataDir });
   const popular = require('./popular').create({ dataDir, userAgent });
-  const suggest = require('./suggest').create({ route, style, wx, fresh, cairn, popular });
+  const closed = require('./closed').create({ dataDir, userAgent });
+  const suggest = require('./suggest').create({ route, style, wx, fresh, cairn, popular, closed });
+  const pois = require('./pois').create({ dataDir, userAgent });
 
   // your style and the ridden roads are worked out here, not while the page waits: now, and when cairn has new activities
   const warm = () => { for (const work of [style.fit, fresh.build]) try { work(); } catch (e) { console.error(`[init] ${e.message}`); } };
   setInterval(warm, 10 * 60e3).unref();
+  // and then the new activities are checked against what was predicted for them (style.js; most of it in another thread)
+  const check = () => style.check().catch(e => console.error(`[init] ${e.message}`));
+  setInterval(check, 10 * 60e3 + 5e3).unref();
+  setTimeout(check, 5e3).unref();
 
-  create({ cairn, route, style, wx, fresh, suggest, auth, cairnUrl, hosts: config.hosts || [] })
+  const garmin = require('./garmin').create({ enabled: config.garmin_upload === true, uv: config.uv, tokenDir: config.garmin_token_dir, log: console.log });
+
+  create({ cairn, route, style, wx, fresh, suggest, closed, pois, auth, cairnUrl, hosts: config.hosts || [], garmin })
     .listen(config.port, config.host, () => {
       console.log(`[init] better-route on http://${config.host}:${config.port}/routes/ (${auth.on ? 'with a password from elsewhere' : 'no password: this computer only'})`);
       setTimeout(warm, 500);

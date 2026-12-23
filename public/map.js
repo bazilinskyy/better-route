@@ -95,8 +95,8 @@
     Object.assign(BR, { waypoints: saved.waypoints || [], sport: saved.sport, savedId: saved.id || null, name: saved.name || '', stale: false });
     status('');
     drawMarkers();
-    const { sport, pts, km, gain, loss, key } = saved;
-    BR.setRoute({ sport, pts, km, gain, loss, key });
+    const { sport, pts, km, gain, loss, key, ways, surfaces } = saved;
+    BR.setRoute({ sport, pts, km, gain, loss, key, ways, surfaces });
     map.fitBounds(line.getBounds(), { padding: [50, 50] });
   };
 

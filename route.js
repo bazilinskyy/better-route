@@ -4,6 +4,17 @@
 // kept in <dataDir>/cache/brouter/ (named by a hash of the request), so the same route is asked for only once.
 // Saved routes are one JSON file each in <dataDir>/routes/. A route is { sport, pts: [[lat, lon, ele], ...],
 // km: [distance at each point], gain, loss }.
+//
+// From BRouter's way tags a route also gets ways: [{ from, to, kind, surface, sac }], stretches in km along it, alike
+// neighbours merged, and surfaces, their summary. A route from a file, or cached before this, has neither.
+//   kind: main (motorway, trunk, primary: busy), road (secondary, tertiary and anything else), quiet (residential,
+//     unclassified, service, living street, pedestrian), cycleway (also a path or footway signed for bicycles), track,
+//     path (path, footway, bridleway), steps, ferry.
+//   surface: paved, gravel (compacted, fine gravel, good tracks), rough (ground, dirt, rock, poor tracks), unknown.
+//     Without a surface tag it is guessed, as cyclists' routers do: from tracktype (grade1 paved, 2 and 3 gravel, 4 and
+//     5 rough); else roads, cycleways and steps paved, a track gravel, a path or bridleway rough; else unknown. A very
+//     bad smoothness is rough whatever the surface.
+//   sac: 1 to 6, sac_scale's hiking (T1) to difficult_alpine_hiking (T6), only where tagged.
 
 const fs = require('fs');
 const path = require('path');
@@ -51,6 +62,98 @@ function climbing(pts) {
 }
 
 const isPoint = p => Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1]) && Math.abs(p[0]) <= 90 && Math.abs(p[1]) <= 180;
+
+const KINDS = ['main', 'road', 'quiet', 'cycleway', 'track', 'path', 'steps', 'ferry'];
+const SURFACES = ['paved', 'gravel', 'rough', 'unknown'];
+const SAC = ['hiking', 'mountain_hiking', 'demanding_mountain_hiking', 'alpine_hiking', 'demanding_alpine_hiking', 'difficult_alpine_hiking'];
+const PAVED = /^(asphalt|concrete(:.*)?|paved|paving_stones(:.*)?|sett|cobblestone|chipseal|metal|wood|bricks?)$/;
+const GRAVEL = /^(compacted|fine_gravel|gravel|pebblestone|unpaved)$/;
+const ROUGH = /^(ground|dirt|earth|soil|grass|grass_paver|sand|mud|rock|stone|unhewn_cobblestone|snow|ice|woodchips|scree)$/;
+
+// the tags of one way, "highway=path surface=dirt ..." -> { kind, surface, sac? }
+function wayOf(text) {
+  const t = Object.fromEntries(String(text).split(' ').map(s => [s.slice(0, s.indexOf('=')), s.slice(s.indexOf('=') + 1)]));
+  const h = (t.highway || '').replace(/_link$/, '');
+  const kind = t.route === 'ferry' ? 'ferry'
+    : /^(motorway|trunk|primary)$/.test(h) ? 'main'
+      : /^(residential|unclassified|service|living_street|pedestrian|road)$/.test(h) ? 'quiet'
+        : h === 'cycleway' || (/^(path|footway)$/.test(h) && t.bicycle === 'designated') ? 'cycleway'
+          : h === 'track' ? 'track' : h === 'steps' ? 'steps' : /^(path|footway|bridleway)$/.test(h) ? 'path' : 'road';
+  const tag = (t.surface || '').split(';')[0], walked = /^(path|bridleway)$/.test(h);
+  let surface;
+  if (/^(very_bad|horrible|very_horrible|impassable)$/.test(t.smoothness)) surface = 'rough';
+  else if (PAVED.test(tag)) surface = 'paved';
+  else if (tag === 'unpaved' && walked) surface = 'rough';
+  else if (GRAVEL.test(tag)) surface = 'gravel';
+  else if (ROUGH.test(tag)) surface = 'rough';
+  else if (kind === 'ferry') surface = 'unknown';
+  else if (/^grade[1-5]$/.test(t.tracktype)) surface = ['paved', 'gravel', 'gravel', 'rough', 'rough'][t.tracktype[5] - 1];
+  else if (h === 'track') surface = 'gravel';
+  else if (walked) surface = 'rough';
+  else surface = h === 'footway' || !h ? 'unknown' : 'paved';
+  const sac = SAC.indexOf(t.sac_scale) + 1;
+  return { kind, surface, ...(sac ? { sac } : {}) };
+}
+
+// add a stretch to ways, joined to the one before when they are alike
+function join(ways, w) {
+  const last = ways[ways.length - 1];
+  if (last && last.kind === w.kind && last.surface === w.surface && last.sac === w.sac) last.to = w.to;
+  else ways.push(w);
+}
+
+// BRouter's table properties.messages: each row holds the tags of the way from the row before to its own point, which
+// is one of the line's points. km: the distance at each point. -> ways, or undefined when there is no usable table
+function waysOf(d, km) {
+  const f = d.features[0], rows = f.properties && f.properties.messages;
+  if (!Array.isArray(rows) || rows.length < 2) return undefined;
+  const [lon, lat, tags] = ['Longitude', 'Latitude', 'WayTags'].map(n => rows[0].indexOf(n));
+  if (lon < 0 || lat < 0 || tags < 0) return undefined;
+  const coords = f.geometry.coordinates, ways = [];
+  let at = 0;
+  for (const row of rows.slice(1)) {
+    let i = at;
+    while (i < coords.length && !(Math.round(coords[i][0] * 1e6) === Number(row[lon]) && Math.round(coords[i][1] * 1e6) === Number(row[lat]))) i++;
+    if (i === coords.length) continue;  // not found: the next row's tags take this stretch too
+    if (km[i] > km[at]) join(ways, { from: km[at], to: km[i], ...wayOf(row[tags]) });
+    at = i;
+  }
+  if (!ways.length) return undefined;
+  ways[ways.length - 1].to = km[km.length - 1];
+  return ways;
+}
+
+// stretches as they may come back from the page: only the known words, and only when they are of a line this long
+function checkWays(ways, length) {
+  if (!Array.isArray(ways) || !ways.length || ways.length > 20000) return undefined;
+  const out = [];
+  let end = 0;
+  for (const w of ways) {
+    if (!w || !(w.from >= end - 0.002 && w.to >= w.from) || !KINDS.includes(w.kind) || !SURFACES.includes(w.surface)) return undefined;
+    end = w.to;
+    out.push({ from: w.from, to: w.to, kind: w.kind, surface: w.surface, ...(Number.isInteger(w.sac) && w.sac >= 1 && w.sac <= 6 ? { sac: w.sac } : {}) });
+  }
+  return Math.abs(end - length) <= 0.02 ? out : undefined;
+}
+
+// shares (0..1) by surface and kind, km on main roads, the hardest grade and for how many km
+function summarise(ways) {
+  const surface = {}, kind = {}, sacs = {};
+  let all = 0;
+  for (const w of ways) {
+    const d = w.to - w.from;
+    all += d;
+    surface[w.surface] = (surface[w.surface] || 0) + d;
+    kind[w.kind] = (kind[w.kind] || 0) + d;
+    if (w.sac) sacs[w.sac] = (sacs[w.sac] || 0) + d;
+  }
+  const mainKm = round(kind.main || 0, 2);
+  for (const o of [surface, kind]) for (const k of Object.keys(o)) o[k] = all ? round(o[k] / all, 3) : 0;
+  const sac = Math.max(0, ...Object.keys(sacs).map(Number)) || null;
+  return { surface, kind, mainKm, sac, sacKm: sac ? round(sacs[sac], 2) : 0 };
+}
+
+const withWays = (r, ways) => (ways ? { ...r, ways, surfaces: summarise(ways) } : r);
 
 // GeoJSON from BRouter -> [[lat, lon, ele]], a missing height taken from the point before (or the first known one)
 function fromGeoJSON(d) {
@@ -107,7 +210,8 @@ function create({ getJSON = fetchJSON, dataDir, userAgent, spacing = SPACING_MS 
     const lonlats = waypoints.map(p => `${p[1].toFixed(6)},${p[0].toFixed(6)}`).join('%7C');
     const url = `${BROUTER}?lonlats=${lonlats}&profile=${PROFILES[sport]}&alternativeidx=${alternative}&format=geojson`;
     const file = path.join(cacheDir, crypto.createHash('sha1').update(url).digest('hex') + '.json');
-    let pts = readJSON(file);
+    const kept = readJSON(file);  // the points alone (as they were kept before), or { pts, ways }
+    let pts = Array.isArray(kept) ? kept : kept && kept.pts, ways = kept && !Array.isArray(kept) ? kept.ways : undefined;
     if (!pts) {
       let answer;
       try {
@@ -117,15 +221,17 @@ function create({ getJSON = fetchJSON, dataDir, userAgent, spacing = SPACING_MS 
         answer = await throttled(url);  // the server was busy and gave up: once more
       }
       pts = fromGeoJSON(answer);
-      writeJSON(file, pts);
+      ways = waysOf(answer, distances(pts));
+      writeJSON(file, ways ? { pts, ways } : pts);
     }
-    return { sport, pts, km: distances(pts), ...climbing(pts) };
+    return withWays({ sport, pts, km: distances(pts), ...climbing(pts) }, ways);
   }
 
   // --- saved routes ---
 
   const fileOf = id => (/^[a-z0-9-]{1,40}$/.test(String(id)) ? path.join(routeDir, `${id}.json`) : null);
-  const get = id => (fileOf(id) ? readJSON(fileOf(id)) : null);
+  const read = id => (fileOf(id) ? readJSON(fileOf(id)) : null);
+  const get = id => { const r = read(id); return r && withWays(r, r.ways); };
 
   function list() {  // newest first, without the points
     let names = [];
@@ -137,7 +243,7 @@ function create({ getJSON = fetchJSON, dataDir, userAgent, spacing = SPACING_MS 
 
   // save({ name, sport, pts, waypoints }) makes a new route; with the id of a saved one, changes what is given.
   // km, gain and loss are worked out from pts (waypoints may be empty: a route from a file). auto: true marks a route
-  // saved by itself, false takes the mark off, left out it stays as it was
+  // saved by itself, false takes the mark off, left out it stays as it was. ways belong to the pts they came with
   function save(input = {}) {
     const old = input.id === undefined ? null : get(input.id);
     if (input.id !== undefined && !old) throw fail(404, 'no such route');
@@ -149,14 +255,17 @@ function create({ getJSON = fetchJSON, dataDir, userAgent, spacing = SPACING_MS 
     const waypoints = r.waypoints ?? [];
     if (!Array.isArray(waypoints) || !waypoints.every(isPoint)) throw fail(400, 'waypoints must be [lat, lon] pairs');
     const pts = r.pts.map(p => [p[0], p[1], Number.isFinite(p[2]) ? p[2] : null]);
+    const km = distances(pts);
+    const ways = checkWays(input.ways !== undefined ? input.ways : input.pts === undefined && old ? old.ways : undefined, km[km.length - 1]);
     const saved = {
       id: old ? old.id : `${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
-      name, sport: r.sport, waypoints, pts, km: distances(pts), ...climbing(pts),
+      name, sport: r.sport, waypoints, pts, km, ...climbing(pts),
       created: old ? old.created : new Date().toISOString()
     };
     if (typeof input.auto === 'boolean' ? input.auto : old && old.auto) saved.auto = true;
+    if (ways) saved.ways = ways;
     writeJSON(fileOf(saved.id), saved);
-    return saved;
+    return withWays(saved, ways);
   }
 
   function remove(id) {
@@ -168,4 +277,4 @@ function create({ getJSON = fetchJSON, dataDir, userAgent, spacing = SPACING_MS 
   return { plan, list, get, save, remove };
 }
 
-module.exports = { create, PROFILES, distances, climbing };
+module.exports = { create, PROFILES, distances, climbing, wayOf, summarise };

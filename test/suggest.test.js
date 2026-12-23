@@ -30,6 +30,16 @@ function straight(waypoints, sport) {
   return { sport, pts, km: distances(pts), gain: 500, loss: 500 };
 }
 
+function setupWx() {
+  return {
+    along: async (r, timeline) => {
+      const wet = Math.max(...r.pts.map(p => p[1])) > 6.05;
+      return r.pts.map((p, i) => ({ i, km: r.km[i], t: timeline.t[i], temp: 15, rain: wet && i > 5 ? 3 : 0, prob: 0, head: i < r.pts.length / 2 ? 20 : -20, cross: 0, sky: 'cloud', day: true, offset: 7200 }));
+    },
+    bestStart: async (r, at, { from }) => [{ start: from, score: Math.max(...r.pts.map(p => p[1])) > 6.05 ? 0.2 : 0.9, why: ['dry and calm'] }]
+  };
+}
+
 function setup(more = {}) {
   const calls = [];
   const deps = {
@@ -40,13 +50,7 @@ function setup(more = {}) {
       timeline: (r, start) => ({ t: r.km.map(k => start + k * 180), breaks: [] }),
       duration: r => ({ moving: r.km[r.km.length - 1] * 180, elapsed: r.km[r.km.length - 1] * 180 })
     },
-    wx: {
-      along: async (r, timeline) => {
-        const wet = Math.max(...r.pts.map(p => p[1])) > 6.05;
-        return r.pts.map((p, i) => ({ i, km: r.km[i], t: timeline.t[i], temp: 15, rain: wet && i > 5 ? 3 : 0, prob: 0, head: i < r.pts.length / 2 ? 20 : -20, cross: 0, sky: 'cloud', day: true, offset: 7200 }));
-      },
-      bestStart: async (r, at, { from }) => [{ start: from, score: Math.max(...r.pts.map(p => p[1])) > 6.05 ? 0.2 : 0.9, why: ['dry and calm'] }]
-    },
+    wx: setupWx(),
     fresh: { novelty: () => ({ share: 0.92 }), has: () => false },
     cairn: { climbs: () => CLIMBS, ascents: () => ({}), activities: () => [], ground: null },
     ...more.deps
@@ -93,6 +97,45 @@ test('high up in the cold months: warned of and ranked lower, the same roads in 
   const summer = await finished(setup(high).suggest, ASK), winter = await finished(setup(high).suggest, { ...ASK, from: '2026-12-24', until: '2026-12-24' });
   assert.ok(!warned(summer) && warned(winter));
   assert.ok(winter.results[0].score.total < summer.results[0].score.total);
+});
+
+// everything west of 5.95 is closed; from: until which day
+const closing = (until = '9999') => {
+  const words = day => (day <= until ? 'closed Nov to May' : null);
+  return {
+    at: async p => day => (p[1] < 5.95 ? words(day) : null),
+    along: async r => day => ({ known: true, stretches: r.pts.some(p => p[1] < 5.95) && words(day) ? [{ i: 0, j: r.pts.length - 1, level: 'closed', short: 'West Road, closed Nov to May', text: 'x' }] : [] })
+  };
+};
+
+test('a closed road: its routes are left out and told apart, or go on a day it is open', async () => {
+  const { suggest, calls } = setup({ deps: { closed: closing() } }), job = await finished(suggest, ASK);
+  assert.ok(job.results.length > 0);
+  for (const r of job.results) assert.ok(suggest.result(job.id, r.n).pts.every(p => p[1] >= 5.95));
+  assert.deepStrictEqual(job.left.find(l => l.name === 'Col de Test'), { name: 'Col de Test', why: ['Col de Test, closed Nov to May'] });
+  assert.ok(!calls.some(c => c.waypoints.some(p => p[1] === 5.8)), 'BRouter is not asked for a closed pass');
+  assert.strictEqual(new Set(job.left.flatMap(l => l.why)).size, job.left.flatMap(l => l.why).length);
+
+  const later = await finished(setup({ deps: { closed: closing('2026-07-14') } }).suggest, ASK), col = later.results.find(r => r.name === 'Col de Test');
+  assert.strictEqual(col.local, '2026-07-15T06:00');
+  assert.ok(!later.left.length);
+
+  const all = { at: async () => () => 'closed', along: async r => () => ({ known: true, stretches: [{ i: 0, j: r.pts.length - 1, level: 'closed', short: 'All, closed', text: 'x' }] }) };
+  const none = await finished(setup({ deps: { closed: all } }).suggest, ASK);
+  assert.strictEqual(none.state, 'done');
+  assert.ok(!none.results.length && none.left.length);
+});
+
+test('snow known from the forecast replaces the winter guess, a failing closed.js brings it back', async () => {
+  const plan = (w, sport) => { const r = straight(w, sport); r.pts.forEach(p => { p[2] += 1800; }); return r; }, winter = { ...ASK, from: '2026-12-24', until: '2026-12-24' };
+  const wx = snow => ({ ...setupWx(), hazards: async () => ({ snow, storms: null, warnings: [] }) });
+  const open = { at: async () => () => null, along: async () => () => ({ known: true, stretches: [] }) };
+  const best = async deps => (await finished(setup({ plan, deps }).suggest, winter)).results[0].score;
+  const bare = await best({ closed: open, wx: wx({ likelyKm: 0, deepKm: 0, possibleKm: 0 }) }), deep = await best({ closed: open, wx: wx({ likelyKm: 20, deepKm: 12, possibleKm: 0 }) });
+  const blind = await best({ closed: { at: async () => { throw new Error('busy'); }, along: async () => { throw new Error('busy'); } }, wx: wx({ likelyKm: 0, deepKm: 0, possibleKm: 0 }) });
+  assert.ok(!bare.why.some(x => /cold months|snow/.test(x)));
+  assert.ok(deep.why.includes('snow likely on the ground for 20 km') && deep.total < bare.total);
+  assert.ok(blind.why.some(x => /cold months/.test(x)) && blind.total < bare.total);
 });
 
 test('to a destination: the direct way, its alternatives and climbs near it', async () => {

@@ -106,3 +106,39 @@ test('auto marks a route saved by itself', t => {
   assert.strictEqual(route.save({ id: made.id, auto: true }).auto, true);
   for (const auto of [undefined, false, 'yes', 1]) assert.ok(!('auto' in route.save({ name: 'x', sport: 'ride', pts, auto })));
 });
+
+// the same line with BRouter's table of way tags: each row ends at a point of the line
+const row = (i, tags) => [String(GEOJSON.features[0].geometry.coordinates[i][0] * 1e6), String(Math.round(GEOJSON.features[0].geometry.coordinates[i][1] * 1e6)), tags];
+const TAGGED = { features: [{ ...GEOJSON.features[0], properties: { messages: [['Longitude', 'Latitude', 'WayTags'],
+  row(1, 'highway=primary surface=asphalt'), row(2, 'reversedirection=yes highway=primary_link'),
+  row(3, 'highway=track tracktype=grade2'), row(5, 'highway=path sac_scale=alpine_hiking')] } }] };
+
+test('way tags become stretches and a summary, kept in the cache and with a saved route', async t => {
+  const { route, calls } = setup(t, async () => TAGGED);
+  const r = await route.plan(WAYPOINTS, 'trail');
+  assert.deepStrictEqual(r.ways.map(w => [w.kind, w.surface, w.sac]), [['main', 'paved', undefined], ['track', 'gravel', undefined], ['path', 'rough', 4]]);
+  assert.deepStrictEqual([r.ways[0].from, r.ways[0].to, r.ways[2].to], [0, r.km[2], r.km[5]]);
+  for (const [k, share] of Object.entries({ paved: 0.4, gravel: 0.2, rough: 0.4 })) assert.ok(Math.abs(r.surfaces.surface[k] - share) < 0.005, k);
+  assert.strictEqual(r.surfaces.sac, 4);
+  assert.strictEqual(r.surfaces.mainKm, 0.22);
+  assert.deepStrictEqual(await route.plan(WAYPOINTS, 'trail'), r);
+  assert.strictEqual(calls.length, 1);
+  const saved = route.save({ name: 'x', sport: 'trail', pts: r.pts, ways: r.ways });
+  assert.deepStrictEqual(route.get(saved.id).ways, r.ways);
+  assert.deepStrictEqual(route.get(saved.id).surfaces, r.surfaces);
+  assert.deepStrictEqual(route.save({ id: saved.id, name: 'y' }).ways, r.ways);
+  assert.ok(!('ways' in route.save({ id: saved.id, pts: r.pts })));  // new points without their ways
+  assert.ok(!('ways' in route.save({ name: 'z', sport: 'trail', pts: r.pts.slice(0, 3), ways: r.ways })));  // of another line
+});
+
+test('guesses where the tags say little', () => {
+  const of = text => Object.values(routes.wayOf(text)).join(' ');
+  assert.strictEqual(of('highway=secondary'), 'road paved');
+  assert.strictEqual(of('highway=track'), 'track gravel');
+  assert.strictEqual(of('highway=track tracktype=grade5'), 'track rough');
+  assert.strictEqual(of('highway=footway'), 'path unknown');
+  assert.strictEqual(of('highway=path bicycle=designated surface=asphalt'), 'cycleway paved');
+  assert.strictEqual(of('highway=residential smoothness=horrible'), 'quiet rough');
+  assert.strictEqual(of('highway=steps sac_scale=hiking'), 'steps paved 1');
+  assert.strictEqual(of('route=ferry'), 'ferry unknown');
+});

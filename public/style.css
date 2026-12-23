@@ -1,6 +1,7 @@
 /* Phone first: the map fills the screen, the sheet lies at the bottom (tap its summary to fold it away). Wider screens
    get the same layout with a lower sheet and smaller controls. Light and dark follow the system. */
 :root { --bg: #ffffff; --surface: #f1f3f4; --text: #1f2326; --muted: #60676d; --line: #d5d9dd; --accent: #1f6feb; --route: #d6336c; --fill: #d6336c33;
+  --paved: #5c6770; --gravel: #c99a2e; --rough: #8d4a1f; --unknown: #c3c8cd;
   --rain: #1c7ed6; --temp: #c2410c; --head: #c92a2a; --tail: #2b8a3e; --night: #1f23261f; }
 @media (prefers-color-scheme: dark) {
   :root { --bg: #16191c; --surface: #23282d; --text: #e8eaed; --muted: #9aa0a6; --line: #353b41; --accent: #5b9bff; --route: #ff5c93; --fill: #ff5c9333;
@@ -97,3 +98,25 @@ progress { width: 100%; accent-color: var(--accent); }
   #toolbar button, #tabs button, #summary, #home { min-height: 36px; }
   #save-form { max-width: 560px; }
 }
+
+.key.paved { --key: var(--paved); } .key.gravel { --key: var(--gravel); } .key.rough { --key: var(--rough); } .key.unknown { --key: var(--unknown); }
+.hazards { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; list-style: none; font-size: 14px; }
+.hazards:empty, .left-out:empty { display: none; }
+.hazards li { padding: 6px 10px; border-left: 4px solid var(--gravel); border-radius: 4px; background: var(--surface); }
+.hazards li.bad { border-color: var(--head); font-weight: 600; }
+.hazards button { display: block; margin-top: 4px; font-weight: 400; }
+.left-out { margin: 0; padding-left: 18px; font-size: 14px; color: var(--muted); }
+.warning { margin: 4px 0 0; font-size: 14px; font-weight: 600; color: var(--head); }
+.places { max-height: 4.5em; overflow-y: auto; font-size: 13px; color: var(--muted); }
+
+#pace, #pace-body { display: flex; flex-direction: column; gap: 10px; }
+#pace h3 { margin: 0; font-size: 15px; }
+#pace table { width: 100%; max-width: 720px; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+#pace th { font-weight: 400; text-align: left; color: var(--muted); }
+#pace th, #pace td { padding: 5px 6px 5px 0; border-bottom: 1px solid var(--line); vertical-align: middle; }
+#pace small { display: block; color: var(--muted); white-space: nowrap; }
+#pace .off { position: relative; width: 30%; min-width: 84px; }
+#pace .bar { position: absolute; top: 4px; bottom: 4px; border-radius: 2px; background: var(--tail); opacity: 0.35; }
+#pace .bar.slow { background: var(--head); }
+#pace .zero { position: absolute; top: 0; bottom: 0; left: 50%; width: 1px; background: var(--muted); }
+#pace .off span { position: relative; }

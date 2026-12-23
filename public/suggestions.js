@@ -1,7 +1,7 @@
 'use strict';
 // The suggestions panel: from where (your position, a point on the map, a stay of a trip in cairn), a loop or to a
 // destination, the sport, how far or how long and which days; then the server's search as it goes on, and its routes as
-// cards, best first, with the reasons. A tap loads one, with its start time. The search is known by its id, kept in
+// cards, best first, with the reasons, and below them what was left out for a closed road. A tap loads one, with its start time. The search is known by its id, kept in
 // localStorage: a phone that slept, or a page opened again, goes on with it.
 
 (() => {
@@ -21,8 +21,9 @@
   const go = BR.el('button', { type: 'button', className: 'main', textContent: 'Suggest routes' });
   const halt = BR.el('button', { type: 'button', textContent: 'Stop', hidden: true });
   const say = BR.el('p', { className: 'note', role: 'status' }), bar = BR.el('progress', { max: 1, value: 0, hidden: true }), cards = BR.el('ol', { id: 'cards' });
+  const left = BR.el('ul', { className: 'left-out' });
   const form = BR.el('div', { id: 'suggest-form' }, field('From', from), field('Where', to), field('Sport', sport), field('How far', size, unit), field('When', days));
-  box.append(form, BR.el('div', { className: 'row' }, go, halt), bar, say, cards);
+  box.append(form, BR.el('div', { className: 'row' }, go, halt), bar, say, cards, left);
 
   const USUAL = { ride: 80, run: 12, trail: 15 };
   sport.value = BR.sport;
@@ -82,6 +83,7 @@
       if (!(value > 0) && !end) { say.textContent = 'How far should it be?'; return; }
       const body = { sport: sport.value, start, to: end, from: BR.day(first), until: BR.day(last), ...(value > 0 ? { [unit.value]: value } : {}) };
       cards.replaceChildren();
+      left.replaceChildren();
       const { id } = await BR.api('suggestions', 'POST', body);
       follow(id);
     } catch (e) { say.textContent = e.message; } finally { if (!search) go.disabled = false; }
@@ -121,6 +123,7 @@
     if (search !== id) return;
     tries = 0;
     show(id, job.results);
+    left.replaceChildren(...(job.left || []).map(l => BR.el('li', { textContent: `Left out: ${l.why.join('; ')}` })));
     if (job.state === 'running') {
       bar.value = job.requests / job.of;
       say.textContent = `${job.step} (${job.requests} of at most ${job.of})`;
@@ -128,7 +131,7 @@
       return;
     }
     over();
-    say.textContent = job.state === 'failed' ? job.error : job.results.length ? '' : 'Nothing found.';
+    say.textContent = job.state === 'failed' ? job.error : job.results.length ? '' : (job.left || []).length ? 'Nothing found with open roads.' : 'Nothing found.';
   }
   document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
 

@@ -31,11 +31,22 @@
 //
 // The model is kept in <dataDir>/style.json and made again when cairn's activities or tracks change. A quarter of the
 // activities (by a hash of the id) is held out to measure the error; the model in use is then fitted on all.
-//   node style.js --report     prints that error, only totals
+//
+// The model also checks itself. check() keeps a running record in <dataDir>/checks.json: each ride, run and trail run
+// predicted by the model fitted on what came before it (walk), against what it took. A new activity is predicted by a
+// fit on all that is older; the past is walked through the same way, in chunks of at most 25 activities or 90 days that
+// share one fit. That takes about a minute the first time and a few seconds later, in a thread of its own. The record has no names and no places.
+// From the record come (all of it worked out from earlier activities only, so its errors are honest ones):
+//   - a correction from recent form, for the moving and for the total time apart: the weighted mean of the last log
+//     ratios, pulled towards none when they are few or old. It is used only for a sport where it made the mean error
+//     smaller, over the whole record and over the last 100 as well;
+//   - the range of a predicted time: the middle two thirds of how far off the outings of about that length were.
+//   node style.js --report     prints both errors, only totals
 
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { Worker, isMainThread, parentPort, workerData } = require('worker_threads');
 
 const VERSION = 1;           // raise when the model changes: the kept one is then made again
 const STEP = 50;             // m, a cell
@@ -53,6 +64,16 @@ const UP = 0.03;             // the gradient from which a cell counts as climbin
 const TOP_GAIN = 80;         // m up before and
 const TOP_DROP = 60;         // m down after make a top
 const ZONES = [-0.08, -0.045, -0.02, 0, 0.02, 0.045];  // gradients between which the effect of bends is interpolated
+
+const CHECKS_VERSION = 1;    // raise when what is recorded changes: the record is then made again
+const CHECKED = { ride: ['ride'], foot: ['run', 'trail'] };  // what is planned here, by what is fitted together
+const CHECK_FROM = 40;       // activities before the first prediction
+const CHUNK = 25, CHUNK_S = 90 * 86400;  // activities, and seconds, predicted with one fit
+const FORM = { half: 10, halfLife: 90 * 86400, shrink: 5, clip: 0.25, max: 0.15, last: 60 };  // half: activities; clip, max: of a log ratio
+const LATELY = 100, GAIN = 0.98;  // the correction is used when it made the mean error at least 2% smaller, over all and over so many last activities
+const LENGTHS = [1.5, 4];    // predicted moving hours between the length classes of the ranges
+const RANGE = [1 / 6, 5 / 6], RANGE_LAST = 150, RANGE_MIN = 20, RANGE_NEAR = 40;
+const HILLY_RUN = 25;        // m/km; such runs say something about trail runs
 
 const SPORTS = { ride: ['Ride'], run: ['Run'], trail: ['TrailRun'], hike: ['Hike'] };
 // how a sport's standstill is told from slow movement (m/s): below `still`, or below `gap` over a gap of a minute
@@ -418,7 +439,7 @@ function fitFoot(acts) {
   const runs = of('run', 22), run = fitSummaries(runs, runShape, FLAT.run);
   const hike = fitSummaries(of('hike', 9), tobler, FLAT.hike);
   // trail: the runs' curve at the level of the trail runs and the hilly runs, leaning on a run 10% slower when few
-  const own = of('trail', 22), trails = [...own, ...runs.filter(a => perKmOf(a) >= 25)];
+  const own = of('trail', 22), trails = [...own, ...runs.filter(a => perKmOf(a) >= HILLY_RUN)];
   const off = trails.length ? weightedMedian(trails.map(a => a.moving_time / summaryMoving(run, a)), recency(trails.map(a => a.start))) : 1.1;
   const w = trails.length / (trails.length + 3);
   const trail = { ...run, flat: run.flat * (w * off + (1 - w) * 1.1) };
@@ -429,10 +450,10 @@ const footTable = m => tableOf(g => m.flat / 1000 * Math.max(0.5, 1 + m.hills * 
 
 // --- the whole model ---
 
-function build(acts, tracks) {
-  const foot = fitFoot(acts), models = {};
-  models.ride = { ...fitSpeed(tracks.ride, bikePrior, NO_EFFECTS, 'ride'), breaks: fitBreaks(tracks.ride, BREAKS.ride), activities: tracks.ride.length, tracks: tracks.ride.length };
-  for (const sport of ['run', 'trail', 'hike']) {
+function build(acts, tracks, sports = Object.keys(SPORTS)) {
+  const foot = sports.some(s => s !== 'ride') ? fitFoot(acts) : null, models = {};
+  if (sports.includes('ride')) models.ride = { ...fitSpeed(tracks.ride, bikePrior, NO_EFFECTS, 'ride'), breaks: fitBreaks(tracks.ride, BREAKS.ride), activities: tracks.ride.length, tracks: tracks.ride.length };
+  for (const sport of ['run', 'trail', 'hike'].filter(s => sports.includes(s))) {
     const m = foot[sport], table = footTable(m);
     models[sport] = { ...fitSpeed(tracks[sport], () => table, { ...NO_EFFECTS, long: m.long }, 'foot'), breaks: fitBreaks(tracks[sport], m.breaks),
       activities: m.n, tracks: tracks[sport].length };
@@ -444,6 +465,8 @@ const breakMinutes = (b, movingS) => {  // { long, short } in all
   const h = movingS / 3600, long = hingeAt(b.total, h);
   return long * 60 < LONG_BREAK ? { long: 0, short: b.short * h + long } : { long, short: b.short * h };
 };
+
+const withBreaks = (b, moving) => { const { long, short } = breakMinutes(b, moving); return moving + 60 * (long + short); };
 
 // Where the long breaks of a route come: [{ i (cell edge), minutes }]. ends: moving seconds at each cell edge
 function placeBreaks(b, c, ends) {
@@ -470,16 +493,21 @@ function placeBreaks(b, c, ends) {
   return out.map(o => ({ i: o.i, minutes: o.minutes * lost }));
 }
 
-// seconds after the start at each point of a route; breaks: true, false or a scale (0.5: half as long)
-function offsets(model, route, breaks = true) {
+// seconds after the start at each point of a route; breaks: true, false or a scale (0.5: half as long);
+// form: the factors of the moving and of the total time (the breaks take up the difference)
+function offsets(model, route, breaks = true, form = { moving: 1, elapsed: 1 }) {
   const scale = breaks === true ? 1 : Math.max(0, Number(breaks) || 0);
   const pts = route.pts;
   if (!pts.length) return { t: [], breaks: [], moving: 0, elapsed: 0 };
   const c = cells(pts, pts.map(p => p[2]), route.km && route.km.length === pts.length ? route.km.map(k => k * 1000) : undefined);
   const time = cellTimes(model, c), ends = [0];
   for (let i = 0; i < c.n; i++) ends.push(ends[i] + time[i]);
-  const moving = ends[c.n], stops = scale ? placeBreaks(model.breaks, c, ends) : [];
-  const slower = 1 + (moving ? scale * breakMinutes(model.breaks, moving).short * 60 / moving : 0);
+  const usual = breakMinutes(model.breaks, ends[c.n]), stops = scale ? placeBreaks(model.breaks, c, ends) : [];
+  const moving = ends[c.n] * form.moving, rest = Math.max(0, withBreaks(model.breaks, ends[c.n]) * form.elapsed - moving) / 60;
+  const long = Math.min(usual.long, rest);
+  for (const s of stops) s.minutes *= long / usual.long;
+  for (let i = 0; i < c.n; i++) { time[i] *= form.moving; ends[i + 1] *= form.moving; }
+  const slower = 1 + (moving ? scale * (rest - long) * 60 / moving : 0);
   const t = [];
   let rested = 0, k = 0;
   const out = [];
@@ -514,10 +542,9 @@ function validate(acts, tracks, isTest = heldOut) {
     const l = rows.filter(r => f(r.of, r.moving));
     return [name, { moving: errors(l.map(r => [r.moving, r.of.moving])), elapsed: errors(l.map(r => [r.elapsed, r.of.elapsed])) }];
   }));
-  const withBreaks = (m, moving) => { const b = breakMinutes(m.breaks, moving); return moving + 60 * (b.long + b.short); };
   for (const sport of Object.keys(SPORTS)) {
     const m = models[sport];
-    const rows = test[sport].map(r => { const moving = total(cellTimes(m, r)); return { of: r, moving, elapsed: withBreaks(m, moving) }; });
+    const rows = test[sport].map(r => { const moving = total(cellTimes(m, r)); return { of: r, moving, elapsed: withBreaks(m.breaks, moving) }; });
     if (sport === 'ride' || rows.length >= 20) {
       out[sport] = { from: 'tracks', groups: table(rows, {
         all: () => true, 'under 20 km': r => r.length < 20000, '20 km and more': r => r.length >= 20000,
@@ -528,7 +555,7 @@ function validate(acts, tracks, isTest = heldOut) {
     }
     const list = acts.filter(a => isTest(a.id) && SPORTS[sport].includes(a.sport) && usable(a, sport === 'hike' ? 9 : 22));
     const f = foot[sport];
-    const sums = list.map(a => { const moving = summaryMoving(f, a); return { of: { start: a.start, moving: a.moving_time, elapsed: a.elapsed_time, perKm: perKmOf(a), known: a.elevation > 0 }, moving, elapsed: withBreaks(f, moving) }; });
+    const sums = list.map(a => { const moving = summaryMoving(f, a); return { of: { start: a.start, moving: a.moving_time, elapsed: a.elapsed_time, perKm: perKmOf(a), known: a.elevation > 0 }, moving, elapsed: withBreaks(f.breaks, moving) }; });
     out[sport] = { from: 'summaries', groups: table(sums, {
       all: () => true, 'climbing unknown': r => !r.known, 'flat (under 15 m/km)': r => r.known && r.perKm < 15, 'hilly (15 m/km and more)': r => r.perKm >= 15,
       'steep (40 m/km and more)': r => r.perKm >= 40, 'last two years': lately, 'over 2 h': (r, moving) => moving > 2 * 3600 }) };
@@ -536,11 +563,133 @@ function validate(acts, tracks, isTest = heldOut) {
   return out;
 }
 
+// --- the record: each activity predicted from what came before it ---
+
+const rounded = Math.round;
+
+// what can be checked, in time order: [{ id, sport, start, date, track } or { ..., act }] (a timed track where there is one)
+function checkable(acts, tracks, sports) {
+  const tracked = new Map(sports.flatMap(s => tracks[s].map(r => [String(r.id), r]))), out = [];
+  for (const a of acts) {
+    const sport = sports.find(s => SPORTS[s].includes(a.sport)), track = tracked.get(String(a.id));
+    if (!sport || !Number.isFinite(a.start) || !(track || (sport !== 'ride' && usable(a, 22)))) continue;
+    const date = /^\d{4}-\d\d-\d\d/.test(a.date) ? a.date.slice(0, 10) : new Date(a.start * 1000).toISOString().slice(0, 10);
+    out.push({ id: a.id, sport, start: a.start, date, ...(track ? { track } : { act: a }),
+      actual: track ? { moving: rounded(track.moving), elapsed: rounded(track.elapsed) } : { moving: rounded(a.moving_time), elapsed: rounded(a.elapsed_time) } });
+  }
+  return out.sort((a, b) => a.start - b.start || (a.id < b.id ? -1 : 1));
+}
+
+// the items without a record that still holds; the first CHECK_FROM have nothing to be predicted from
+function unchecked(items, records) {
+  const had = new Map(records.map(r => [String(r.id), r]));
+  const holds = (r, it) => r && r.sport === it.sport && r.actual.moving === it.actual.moving && r.actual.elapsed === it.actual.elapsed;
+  return items.filter((it, i) => i >= CHECK_FROM && !holds(had.get(String(it.id)), it));
+}
+
+// records of these (in time order), each chunk predicted by a fit on everything older than its first one
+function walk(items, missing, sports) {
+  const out = [];
+  for (let k = 0; k < missing.length;) {
+    const first = missing[k], before = items.slice(0, items.findIndex(it => it.id === first.id)), tracks = {};
+    for (const s of Object.keys(SPORTS)) tracks[s] = before.filter(it => it.sport === s && it.track).map(it => it.track);
+    // on foot every activity's summary counts, tracked or not, as in the model in use
+    const { models, foot } = build(before.map(it => it.act || it.summary).filter(Boolean), tracks, sports);
+    for (const from = k; k < missing.length && k < from + CHUNK && missing[k].start <= first.start + CHUNK_S; k++) {
+      const { id, sport, start, date, actual, track, act } = missing[k];
+      const moving = track ? total(cellTimes(models[sport], track)) : summaryMoving(foot[sport], act);
+      const elapsed = withBreaks((track ? models : foot)[sport].breaks, moving), gain = track ? track.gain : act.elevation;
+      out.push({ id, date, start, sport, km: Math.round(track ? track.length / 100 : act.distance * 10) / 10, gain: gain > 0 ? rounded(gain) : null,
+        predicted: { moving: rounded(moving), elapsed: rounded(elapsed) }, actual });
+    }
+  }
+  return out;
+}
+
+// walk() in a thread of its own, so that the page is served meanwhile
+const walkAside = jobs => new Promise((resolve, reject) => {
+  const w = new Worker(__filename, { workerData: { walk: jobs } });
+  w.once('message', resolve);
+  w.once('error', reject);
+  w.once('exit', code => reject(new Error(`the check stopped (${code})`)));  // after a message this changes nothing
+});
+
+// --- what the record says ---
+
+const median = v => quantile(v, 0.5);
+
+// how the last activities before number i differ from the prediction, as a log ratio, at the time `now`
+function form(list, off, i, now) {
+  let s = 0, w = 0;
+  for (let j = i - 1; j >= Math.max(0, i - FORM.last); j--) {
+    const k = 0.5 ** ((i - 1 - j) / FORM.half + Math.max(0, now - list[j].start) / FORM.halfLife);
+    s += k * clamp(off[j], -FORM.clip, FORM.clip); w += k;
+  }
+  return clamp(s / (w + FORM.shrink), -FORM.max, FORM.max);
+}
+
+// One sport's records in time order; what: 'moving' or 'elapsed'. off: log ratios of real to predicted, factor: the
+// correction that was in use for each, always: the one that would have been without the condition; next(now): for a new one
+function judge(list, what) {
+  const off = list.map(r => Math.log(r.actual[what] / r.predicted[what])), factor = [], always = [];
+  const plain = [0], better = [0];  // the sizes of the errors, summed up to each (one wild day counts no more than the clip)
+  const add = (sums, x) => sums.push(sums[sums.length - 1] + Math.min(FORM.clip, Math.abs(x)));
+  const less = (from, to) => better[to] - better[from] < GAIN * (plain[to] - plain[from]);
+  const helps = i => i >= CHECK_FROM && less(0, i) && less(Math.max(0, i - LATELY), i);
+  list.forEach((r, i) => {
+    const c = form(list, off, i, r.start);
+    always.push(Math.exp(c));
+    factor.push(helps(i) ? Math.exp(c) : 1);
+    add(plain, off[i]); add(better, off[i] - c);
+  });
+  const on = helps(list.length);
+  return { off, factor, always, on, next: now => { const lately = form(list, off, list.length, now); return { lately, factor: on ? Math.exp(lately) : 1 }; } };
+}
+
+const corrected = (p, m, e) => ({ moving: p.moving * m, elapsed: Math.max(p.moving * m, p.elapsed * e) });
+const lengthClass = moving => LENGTHS.filter(h => moving >= h * 3600).length;
+
+// { sport: { list, moving, elapsed (from judge), used: the corrected predictions } }
+function studied(records) {
+  return Object.fromEntries(Object.values(CHECKED).flat().map(sport => {
+    const list = records.filter(r => r.sport === sport), moving = judge(list, 'moving'), elapsed = judge(list, 'elapsed');
+    return [sport, { list, moving, elapsed, used: list.map((r, i) => corrected(r.predicted, moving.factor[i], elapsed.factor[i])) }];
+  }));
+}
+
+// the range of a new prediction ({ moving, elapsed }), or null with too little to go by
+function likely(study, sport, p) {
+  const of = s => study[s].list.map((r, i) => ({ r, used: study[s].used[i] }));
+  let pool = of(sport);
+  if (sport === 'trail' && pool.length < RANGE_MIN) pool = [...pool, ...of('run').filter(x => x.r.gain / x.r.km >= HILLY_RUN)].sort((a, b) => a.r.start - b.r.start);
+  let near = pool.filter(x => lengthClass(x.used.moving) === lengthClass(p.moving)).slice(-RANGE_LAST);
+  if (near.length < RANGE_MIN) {  // few that long: the nearest in length
+    const far = x => Math.abs(Math.log(x.used.moving / p.moving));
+    near = [...pool].sort((a, b) => far(a) - far(b)).slice(0, RANGE_NEAR);
+  }
+  if (near.length < RANGE_MIN || !(p.moving > 0)) return null;
+  const range = what => {
+    const off = near.map(x => x.r.actual[what] / x.used[what]);
+    return [Math.min(1, quantile(off, RANGE[0])), Math.max(1, quantile(off, RANGE[1]))].map(f => Math.round(p[what] * f));
+  };
+  return { moving: range('moving'), elapsed: range('elapsed'), from: near.length };
+}
+
 // --- the module ---
 
-function create({ cairn, dataDir, log = console.log }) {
-  const file = path.join(dataDir, 'style.json');
-  let kept = null, seen = null;
+function create({ cairn, dataDir, log = console.log, now = () => Date.now() }) {
+  const file = path.join(dataDir, 'style.json'), checksFile = path.join(dataDir, 'checks.json');
+  let kept = null, seen = null, tracksRead = null;  // the tracks a fit has read, until check() has used them
+  let record = null, study = null, checking = null, failed = null;
+
+  function write(to, value) {
+    try {
+      fs.mkdirSync(dataDir, { recursive: true });
+      const tmp = `${to}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(value));
+      fs.renameSync(tmp, to);
+    } catch (e) { log(`[style] ${e.message}`); }
+  }
 
   function signature() {
     const acts = cairn.activities(), ids = cairn.trackIds();
@@ -581,14 +730,84 @@ function create({ cairn, dataDir, log = console.log }) {
     const { models } = build(acts, tracks);
     kept = { key, made: new Date().toISOString(), models, validation: validate(acts, tracks) };
     kept.seconds = (Date.now() - began) / 1000;
+    tracksRead = { key, tracks };
     log(`[style] fitted on ${tracks.ride.length} rides, ${sum(['run', 'trail', 'hike'].map(s => tracks[s].length))} tracks on foot in ${kept.seconds.toFixed(1)} s`);
-    try {
-      fs.mkdirSync(dataDir, { recursive: true });
-      const tmp = `${file}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(kept));
-      fs.renameSync(tmp, file);
-    } catch (e) { log(`[style] ${e.message}`); }
+    write(file, kept);
     return kept;
+  }
+
+  // the record as it is now: { key, records in time order } (empty before the first check)
+  function records() {
+    if (!record) {
+      record = { version: CHECKS_VERSION, key: null, records: [] };
+      try {
+        const d = JSON.parse(fs.readFileSync(checksFile, 'utf8'));
+        if (d.version === CHECKS_VERSION && Array.isArray(d.records)) record = d;
+      } catch (_) { /* none yet */ }
+    }
+    return record;
+  }
+
+  // brings the record up to date with cairn; the promise is of the number of records made
+  function check() {
+    if (!checking) checking = update().finally(() => { checking = null; });
+    return checking;
+  }
+  async function update() {
+    const key = signature(), had = records();
+    if (had.key === key || failed === key) { tracksRead = null; return 0; }
+    const began = Date.now(), acts = cairn.activities(), tracks = tracksRead && tracksRead.key === key ? tracksRead.tracks : readTracks();
+    tracksRead = null;
+    const jobs = [], valid = new Set(), byId = new Map(acts.map(a => [String(a.id), a]));
+    for (const sports of Object.values(CHECKED)) {
+      const items = checkable(acts, tracks, sports), missing = unchecked(items, had.records), again = new Set(missing.map(it => it.id));
+      for (const it of items) if (!again.has(it.id)) valid.add(String(it.id));
+      if (sports !== CHECKED.ride) for (const it of items) if (it.track && usable(byId.get(String(it.id)), 22)) it.summary = byId.get(String(it.id));
+      if (missing.length) jobs.push({ items, missing, sports });
+    }
+    let made = [];
+    try { if (jobs.length) made = await walkAside(jobs); } catch (e) {
+      failed = key;  // not again until the activities change
+      log(`[style] ${e.message}`);
+      return 0;
+    }
+    const all = [...had.records.filter(r => valid.has(String(r.id))), ...made].sort((a, b) => a.start - b.start);
+    record = { version: CHECKS_VERSION, key, records: all };
+    study = null;
+    write(checksFile, record);
+    if (made.length) log(`[style] ${made.length} activities checked against their prediction in ${((Date.now() - began) / 1000).toFixed(1)} s`);
+    return made.length;
+  }
+
+  const studies = () => study || (study = studied(records().records));
+  // the correction in use for a new prediction, with how the last ones differ (log ratios) whether it is used or not
+  function formOf(sport) {
+    const s = studies()[sport];
+    if (!s) return { moving: 1, elapsed: 1, lately: { moving: 0, elapsed: 0 } };
+    const m = s.moving.next(now() / 1000), e = s.elapsed.next(now() / 1000);
+    return { moving: m.factor, elapsed: e.factor, lately: { moving: m.lately, elapsed: e.lately } };
+  }
+
+  // how good the predictions of a sport have been
+  function checked(sport) {
+    const s = studies()[sport], r3 = x => Math.round(x * 1000) / 1000;
+    if (!s) return null;
+    const n = Math.min(20, s.list.length), last = s.list.slice(-n), used = s.used.slice(-n), f = formOf(sport);
+    const error = what => (n ? r3(median(last.map((r, i) => Math.abs(used[i][what] / r.actual[what] - 1)))) : null);
+    const out = { n: s.list.length, last: n, moving: error('moving'), elapsed: error('elapsed'),
+      lately: { moving: r3(Math.exp(f.lately.moving)), elapsed: r3(Math.exp(f.lately.elapsed)) }, correction: { moving: r3(f.moving), elapsed: r3(f.elapsed) } };
+    return { ...out, text: sentence(sport, out) };
+  }
+
+  // for the page: no ids
+  function checks() {
+    const all = Object.values(studies()).flatMap(s => s.list.map((r, i) => ({ r, used: s.used[i] }))).sort((a, b) => b.r.start - a.r.start);
+    const round = p => ({ moving: Math.round(p.moving), elapsed: Math.round(p.elapsed) });
+    return {
+      ready: records().key !== null, working: !!checking,
+      sports: Object.fromEntries(Object.values(CHECKED).flat().map(s => [s, checked(s)])),
+      recent: all.slice(0, 30).map(({ r, used }) => ({ date: r.date, sport: r.sport, km: r.km, gain: r.gain, predicted: round(used), actual: r.actual }))
+    };
   }
 
   const modelOf = sport => {
@@ -599,14 +818,15 @@ function create({ cairn, dataDir, log = console.log }) {
 
   // (start in epoch seconds) => timeline; the work is done once, here
   function timelineFor(route, { breaks = true } = {}) {
-    const o = offsets(modelOf(route.sport), route, breaks);
+    const o = offsets(modelOf(route.sport), route, breaks, formOf(route.sport));
     return start => ({ t: o.t.map(s => start + s), breaks: o.breaks.map(b => ({ km: b.km, at: Math.round(start + b.after), minutes: b.minutes })) });
   }
   const timeline = (route, start, opts) => timelineFor(route, opts)(start);
 
+  // seconds; likely: { moving: [from, to], elapsed: [from, to], from: the number of outings it rests on }, or null
   function duration(route) {
-    const o = offsets(modelOf(route.sport), route);
-    return { moving: Math.round(o.moving), elapsed: Math.round(o.elapsed) };
+    const o = offsets(modelOf(route.sport), route, true, formOf(route.sport));
+    return { moving: Math.round(o.moving), elapsed: Math.round(o.elapsed), likely: studies()[route.sport] ? likely(studies(), route.sport, o) : null };
   }
 
   function describe(sport) {
@@ -620,18 +840,69 @@ function create({ cairn, dataDir, log = console.log }) {
       speeds: (sport === 'ride' ? [-10, -6, -3, 0, 3, 6, 9, 12] : [-20, -10, -5, 0, 5, 10, 20]).map(g => ({ grade: g, kmh: r1(kmh(g)) })),
       tiredPerHour: Math.round(m.tired * 1000) / 1000,
       breaks: [2, 4, 6].map(day),  // of a day with so many moving hours: long breaks, their minutes, minutes of short stops
-      error: v.groups
+      error: v.groups,
+      checks: checked(sport)  // the predictions of your past activities against what they took, and the correction in use
     };
   }
 
-  return { fit, timeline, timelineFor, duration, describe };
+  return { fit, check, checks, records: () => records().records, timeline, timelineFor, duration, describe };
+}
+
+const NAMES = { ride: ['ride', 'rides'], run: ['run', 'runs'], trail: ['trail run', 'trail runs'] };
+function sentence(sport, c) {
+  const [one, many] = NAMES[sport], pc = x => `${Math.round(100 * x)}%`;
+  if (!c.last) return `No ${many} checked yet.`;
+  const start = c.last === 1 ? `Your last ${one}: ${pc(c.moving)} off on moving time, ${pc(c.elapsed)} on total time`
+    : `Your last ${c.last} ${many}: half of them within ${pc(c.moving)} on moving time, ${pc(c.elapsed)} on total time`;
+  const m = Math.round(100 * (c.lately.moving - 1)), e = Math.round(100 * (c.lately.elapsed - 1));
+  const lately = [m && `moving ${Math.abs(m)}% ${m < 0 ? 'faster' : 'slower'}`, e && `out ${Math.abs(e)}% ${e < 0 ? 'shorter' : 'longer'}`].filter(Boolean);
+  const on = [c.correction.moving !== 1 && 'moving', c.correction.elapsed !== 1 && 'total'].filter(Boolean);
+  const use = on.length ? `New predictions are corrected for that in the ${on.join(' and the ')} time.`
+    : c.n < CHECK_FROM ? 'New predictions are not corrected for that: too few to go by.' : 'New predictions are not corrected for that: it has not made them better.';
+  return lately.length ? `${start}; lately ${lately.join(' and ')} than the model says. ${use}` : `${start}; lately as the model says.`;
 }
 
 module.exports = { create, smooth, cells, tops, fromBins, cellTimes, climbSpeed, placeBreaks, offsets, readTrack };
 
-if (require.main === module) {
+// the record in groups: the median error of the model alone, as it was corrected at the time, and corrected always
+function printChecks(records) {
+  const study = studied(records), newest = records.length ? records[records.length - 1].start : 0;
+  const pc = v => (v.length ? `${(100 * median(v.map(Math.abs))).toFixed(1).padStart(5)}%` : '    - ');
+  console.log('each activity predicted from those before it: the median absolute error of the model alone, with the correction\nas it was in use at the time, and with the correction always on; then how many fell in the range of two thirds\n');
+  for (const [sport, s] of Object.entries(study)) {
+    const n = s.list.length, hilly = r => r.gain / r.km >= (sport === 'ride' ? 10 : 15), long = r => lengthClass(r.predicted.moving);
+    const groups = { all: () => true, 'last two years': r => r.start > newest - 2 * 365 * 86400, 'last 100': (r, i) => i >= n - LATELY, 'last 20': (r, i) => i >= n - 20,
+      'under 1.5 h': r => long(r) === 0, '1.5 to 4 h': r => long(r) === 1, '4 h and more': r => long(r) === 2, hilly, 'not hilly': r => !hilly(r) };
+    console.log(`${sport} (${n}); correction in use now: moving ${s.moving.on ? 'yes' : 'no'}, elapsed ${s.elapsed.on ? 'yes' : 'no'}`.padEnd(66) + 'moving time               elapsed time');
+    const always = s.list.map((r, i) => corrected(r.predicted, s.moving.always[i], s.elapsed.always[i]));
+    for (const [name, f] of Object.entries(groups)) {
+      const at = s.list.map((r, i) => i).filter(i => f(s.list[i], i));
+      const three = what => [s.list.map(r => r.predicted), s.used, always].map(p => pc(at.map(i => p[i][what] / s.list[i].actual[what] - 1))).join(' ');
+      console.log(`  ${name.padEnd(28)} n ${String(at.length).padStart(4)}   ${three('moving')}      ${three('elapsed')}`);
+    }
+    // the ranges, each from the records before it; of the last 300
+    const hit = { moving: 0, elapsed: 0 };
+    let tried = 0;
+    for (let i = Math.max(0, n - 300); i < n; i++) {
+      const before = Object.fromEntries(Object.entries(study).map(([k, o]) => {
+        const m = o.list.findIndex(r => r.start >= s.list[i].start), end = m < 0 ? o.list.length : m;
+        return [k, { list: o.list.slice(0, end), used: o.used.slice(0, end) }];
+      }));
+      const l = likely(before, sport, s.used[i]);
+      if (!l) continue;
+      tried++;
+      for (const what of ['moving', 'elapsed']) if (s.list[i].actual[what] >= l[what][0] && s.list[i].actual[what] <= l[what][1]) hit[what]++;
+    }
+    if (tried) console.log(`  in the range: ${Math.round(100 * hit.moving / tried)}% on moving time, ${Math.round(100 * hit.elapsed / tried)}% on total time (of the last ${tried})`);
+    console.log('');
+  }
+}
+
+if (!isMainThread) {
+  if (workerData && workerData.walk) parentPort.postMessage(workerData.walk.flatMap(j => walk(j.items, j.missing, j.sports)));
+} else if (require.main === module) {
   if (!process.argv.includes('--report')) {
-    console.log('node style.js --report   fit on three quarters of the activities, print the error on the rest');
+    console.log('node style.js --report   fit on three quarters of the activities, print the error on the rest; then the record of the predictions');
   } else {
     const read = f => { try { return JSON.parse(fs.readFileSync(path.join(__dirname, f), 'utf8')); } catch (_) { return {}; } };
     const config = { ...read('default.config'), ...read('config') };
@@ -646,8 +917,14 @@ if (require.main === module) {
       console.log('  km/h by gradient: ' + d.speeds.map(s => `${s.grade}%: ${s.kmh}`).join('  '));
       console.log('  breaks: ' + d.breaks.map(b => `${b.hours} h: ${b.count} of ${b.minutes} min in all + ${b.short} min short`).join('; ') + '\n');
     }
+    const began = Date.now();
+    style.check().then(made => {
+      console.log(`${made} activities added to the record in ${((Date.now() - began) / 1000).toFixed(1)} s\n`);
+      printChecks(style.records());
+      for (const sport of Object.values(CHECKED).flat()) console.log(`${sport}: ${style.describe(sport).checks.text}`);
+    }).catch(e => { console.error(e.message); process.exitCode = 1; });
   }
 }
 
 // for the report of a different split while working on the model
-module.exports.internals = { build, validate, heldOut };
+module.exports.internals = { build, validate, heldOut, judge, studied, likely };

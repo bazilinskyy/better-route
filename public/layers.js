@@ -1,7 +1,8 @@
 'use strict';
 // More on the map: cairn's climbs as small markers with a link to their pages in cairn (when config "cairn_url" is
 // set), the signed cycling, mountain bike and hiking routes (Waymarked Trails) and OpenStreetMap's public GPS traces as
-// layers to switch on, and the line of the route coloured by the weather on it or by where you have not been.
+// layers to switch on, and the line of the route coloured by the weather on it or by where you have not been. Also water,
+// food and huts near the route (pois.js): a layer, off at first, with a short list of them along the route.
 
 (() => {
   const { map } = BR, KEY = 'better-route-layers';
@@ -9,7 +10,9 @@
   const signed = kind => L.tileLayer(`https://tile.waymarkedtrails.org/${kind}/{z}/{x}/{y}.png`, { maxZoom: 18, opacity: 0.8,
     attribution: `<a href="https://${kind}.waymarkedtrails.org">Waymarked Trails</a> (<a href="https://creativecommons.org/licenses/by-sa/3.0/de/deed.en">CC BY-SA</a>), ${osm}` });
   const climbs = L.layerGroup(), renderer = L.canvas({ padding: 0.3 });
+  const places = L.layerGroup();
   const overlays = {
+    'Water, food, huts': places,
     'Famous climbs': climbs, 'Cycling routes': signed('cycling'), 'Mountain bike routes': signed('mtb'), 'Hiking routes': signed('hiking'),
     'GPS traces': L.tileLayer('https://gps.tile.openstreetmap.org/lines/{z}/{x}/{y}.png', { maxZoom: 20, opacity: 0.7, attribution: `GPS traces ${osm}` })
   };
@@ -104,4 +107,65 @@
   choice.addEventListener('change', colour);
   document.addEventListener('routechange', colour);
   document.addEventListener('weatherchange', () => { if (choice.value === 'weather') colour(); });
+
+  // --- water, food, huts ---
+
+  const PLACE = { water: ['water', '#1c7ed6'], spring: ['spring, not checked', '#74c0fc'], food: ['food', '#2f9e44'], hut: ['hut', '#a61e4d'],
+    shelter: ['shelter', '#795548'], toilets: ['toilets', '#868e96'], repair: ['bicycle repair', '#f08c00'], bikeshop: ['bicycle shop', '#f08c00'] };
+  const along = BR.el('div', { className: 'places' }), had = new WeakMap();  // route -> its places
+  tools.before(along);
+  let wait = null;
+
+  // the short list: all water and huts, and a place to eat at most every 5 km
+  function listed(all) {
+    let eaten = -Infinity;
+    return all.filter(p => {
+      if (p.kind === 'food') { if (p.km - eaten < 5) return false; eaten = p.km; return true; }
+      return p.kind === 'water' || p.kind === 'spring' || p.kind === 'hut';
+    }).map(p => {
+      const [word] = PLACE[p.kind], generic = p.kind === 'water' || p.kind === 'spring';
+      return `km ${p.km.toFixed(1)} ${generic ? word : `${p.name} (${word})`}`;
+    }).join(' · ');
+  }
+
+  function show(found) {
+    places.clearLayers();
+    for (const p of found.places) {
+      const [word, fillColor] = PLACE[p.kind];
+      L.circleMarker([p.lat, p.lon], { renderer, radius: 6, color: '#fff', weight: 2, fillColor, fillOpacity: 1, bubblingMouseEvents: false })
+        .bindPopup(() => BR.el('div', { className: 'climb' }, BR.el('strong', { textContent: p.name }),
+          BR.el('span', { textContent: `${word} · km ${p.km.toFixed(1)} · ${p.off} m off the route` }),
+          p.hours ? BR.el('span', { textContent: `Open: ${p.hours}` }) : null), { autoPanPaddingTopLeft: [10, 115] })
+        .addTo(places);
+    }
+    along.textContent = [listed(found.places) || 'No water, food or huts found along the route', found.partial && '(incomplete: the map server did not answer for all of it)'].filter(Boolean).join(' ');
+  }
+
+  // a moment after the last change, so that a route being drawn is not asked about at every point
+  function lookUp() {
+    clearTimeout(wait);
+    places.clearLayers();
+    along.textContent = '';
+    const r = BR.route;
+    if (!map.hasLayer(places) || !r || BR.stale) return;
+    if (had.has(r)) { show(had.get(r)); return; }
+    along.textContent = 'Looking for water, food and huts ...';
+    wait = setTimeout(async () => {
+      try {
+        // a busy map server answers in parts: ask again a few times, it goes on from what it has
+        for (let turn = 0; turn < 5; turn++) {
+          const found = await BR.routeCall('pois');
+          if (!found.partial) had.set(r, found);
+          if (BR.route !== r || !map.hasLayer(places)) return;
+          show(found);
+          if (!found.partial) return;
+          await new Promise(done => setTimeout(done, 20000));
+          if (BR.route !== r || !map.hasLayer(places)) return;
+        }
+      } catch (e) { if (BR.route === r) along.textContent = e.message; }
+    }, 1500);
+  }
+  BR.placesOn = () => map.hasLayer(places);  // an export then carries them as course points
+  places.on('add remove', () => setTimeout(lookUp));  // after the map knows
+  document.addEventListener('routechange', lookUp);
 })();

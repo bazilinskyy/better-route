@@ -23,7 +23,10 @@ const NAME_BYTES = 16;                  // 15 and the closing zero
 
 const SPORT = { ride: [2, 0], run: [1, 0], trail: [1, 3] };           // [sport, sub_sport]
 const POINT_TYPES = ['generic', 'summit', 'valley', 'water', 'food', 'danger', 'left', 'right', 'straight', 'first_aid',
-  'fourth_category', 'third_category', 'second_category', 'first_category', 'hors_category', 'sprint'];
+  'fourth_category', 'third_category', 'second_category', 'first_category', 'hors_category', 'sprint', 'left_fork',
+  'right_fork', 'middle_fork', 'slight_left', 'sharp_left', 'slight_right', 'sharp_right', 'u_turn', 'segment_start',
+  'segment_end', null, 'campsite', 'aid_station', 'rest_area', 'general_distance', 'service', 'energy_gel',
+  'sports_drink', 'mile_marker', 'checkpoint', 'shelter', 'meeting_spot', 'overlook', 'toilet'];
 
 // base types: [code, bytes, invalid value, Buffer method]
 const ENUM = [0x00, 1, 0xFF, 'UInt8'];

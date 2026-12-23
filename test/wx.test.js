@@ -6,14 +6,14 @@ const assert = require('node:assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { create, summary, bearing, headwind, interpolate, skyOf, sample } = require('../wx');
+const { create, summary, bearing, headwind, interpolate, skyOf, sample, snowLine, snowOn, stormAt } = require('../wx');
 
 const T0 = Date.UTC(2026, 5, 1) / 1000;  // the forecast's first hour
 const HOURS = 16 * 24;
 const near = (a, b, eps = 0.1) => assert.ok(Math.abs(a - b) <= eps, `${a} is not ${b}`);
 
 // a getJSON that answers like Open-Meteo; value(hour) overrides the calm sunny default
-function fake(value = () => ({})) {
+function fake(value = () => ({}), ground = () => 500) {
   const asked = [], urls = [];
   const getJSON = async url => {
     urls.push(url);
@@ -25,11 +25,11 @@ function fake(value = () => ({})) {
       const hourly = { time: [] };
       for (let h = 0; h < HOURS; h++) {
         const v = { temperature_2m: 18, apparent_temperature: 18, precipitation: 0, precipitation_probability: 0, wind_speed_10m: 5,
-          wind_gusts_10m: 10, wind_direction_10m: 0, weather_code: 0, is_day: 1, ...value(h) };
+          wind_gusts_10m: 10, wind_direction_10m: 0, weather_code: 0, is_day: 1, ...value(h, +la, +lon[n], q.get('elevation').split(',')[n]) };
         hourly.time.push(T0 + h * 3600);
         for (const [k, x] of Object.entries(v)) (hourly[k] ||= []).push(x);
       }
-      return { utc_offset_seconds: 0, hourly };
+      return { utc_offset_seconds: 0, elevation: ground(+la), hourly };
     });
     return list.length === 1 ? list[0] : list;
   };
@@ -152,4 +152,66 @@ test('cold at the top counts more on a bike, and dark at the end is said', () =>
   assert.ok(ride.score < summary(wx('Run')).score);
   assert.ok(ride.why.some(x => x.startsWith('2 °C at the top')), ride.why.join('; '));
   assert.ok(ride.why.includes('dark for the last 10 min'), ride.why.join('; '));
+});
+
+// up from 500 m to 2,000 m at km 20 and down again
+const pass = sport => north(40, 0.5, k => 2000 - 75 * Math.abs(k - 20), sport);
+const weather = (route, value, ground) => create({ getJSON: fake(value, ground).getJSON, dataDir: tmp(), now: () => T0 * 1000 });
+
+test('the snow line between the bare and the snowy ground of the model', () => {
+  const line = snowLine([[800, 0], [1400, 0], [1900, 40], [2400, 90]]);
+  assert.deepStrictEqual([700, 1500, 2000].map(e => snowOn(line, e)), [0, 1, 2]);
+  assert.deepStrictEqual([900, 1700, 2500].map(e => snowOn(snowLine([[1000, 20], [1600, 0]]), e)), [0, 2, 2]);  // they disagree in between
+  const bare = snowLine([[800, 0], [1400, 0]]);
+  assert.deepStrictEqual([1000, 1500, 2300].map(e => snowOn(bare, e)), [0, 0, null]);  // nothing known that high
+  assert.strictEqual(snowOn(snowLine([]), 1000), null);
+});
+
+test('snow on the ground: how much of the route, in words, and worst on a trail', async () => {
+  // the model's ground rises with the latitude, and has snow from 1,500 m
+  const ground = la => 500 + (la - 46) * 111.2 / 20 * 1300, value = (h, la, lon, e) => ({ snow_depth: e === 'nan' && ground(la) >= 1500 ? 0.6 : 0 });
+  const score = {};
+  for (const sport of ['ride', 'run', 'trail']) {
+    const route = pass(sport), w = weather(route, value, ground), tl = s => at(route, s);
+    const { snow, warnings } = await w.hazards(route, tl, T0 + 36000);
+    assert.ok(snow.likelyKm > 8 && snow.likelyKm < 30, String(snow.likelyKm));
+    assert.match(warnings[0].text, /^Snow likely on the ground above about 1,[4-9]00 m: \d+ km of this route/);
+    assert.match(warnings[0].text, sport === 'ride' ? /main roads are usually cleared/ : /avalanche/);
+    const s = w.summary(await w.along(route, tl(T0 + 36000)));
+    assert.ok(s.why.some(x => /^snow likely on the ground for \d+ km/.test(x)), s.why.join('; '));
+    score[sport] = s.score;
+  }
+  assert.ok(score.trail < score.ride && score.trail < score.run);
+  const route = pass('ride'), dry = await weather(route, () => ({ snow_depth: 0 }), ground).hazards(route, s => at(route, s), T0 + 36000);
+  assert.deepStrictEqual(dry.warnings, []);
+  const cold = await weather(route, h => ({ temperature_2m: -2, precipitation: h < 8 ? 1 : 0 })).hazards(route, s => at(route, s), T0 + 36000);
+  assert.ok(cold.warnings.some(x => /^New snow .*about 8 cm in the 24 hours/.test(x.text)), JSON.stringify(cold.warnings));
+});
+
+test('storms: likely by the code, possible with CAPE and showers only', () => {
+  const h = more => ({ time: [0, 3600], temperature_2m: [20, 20], weather_code: [2, 2], cape: [0, 0], precipitation_probability: [0, 0], ...more });
+  assert.strictEqual(stormAt(h({ weather_code: [95, 95] }), 600), 2);
+  assert.strictEqual(stormAt(h({ cape: [900, 900], precipitation_probability: [50, 50] }), 600), 1);
+  assert.strictEqual(stormAt(h({ cape: [2000, 2000] }), 600), 0);
+  assert.strictEqual(stormAt(h({}), 7200), null);
+});
+
+test('a storm on the top: when, where you would be, the latest start; and the best start is off it in time', async () => {
+  const route = pass('ride'), w = weather(route, h => (h % 24 >= 15 && h % 24 < 20 ? { weather_code: 95, precipitation: 4 } : {})), tl = s => at(route, s, 10);
+  const { storms, warnings } = await w.hazards(route, tl, T0 + 13.5 * 3600);
+  assert.strictEqual(storms.risk, 2);
+  // the high part ends at km 25 (from 1,625 m): two and a half hours; an hour before the hour of 15:00, which begins at 14:30
+  assert.strictEqual(warnings[0].text, 'Thunderstorms likely from about 15:00; you would be on the top (2,000 m) at 15:30. Start by 10:30 to be below 1,650 m by 13:00.');
+  assert.strictEqual(warnings[0].start, '2026-06-01T10:30');
+  const early = await w.hazards(route, tl, T0 + 9 * 3600);
+  assert.strictEqual(early.storms.risk, 0);
+  assert.strictEqual(early.warnings[0].text, 'Thunderstorms likely from about 15:00; you would be off the high part at 11:30.');
+  const best = await w.bestStart(route, tl, { from: T0 + 6 * 3600, to: T0 + 15 * 3600 });
+  assert.ok(best[0].start <= storms.latest);
+  const late = best.find(b => b.start === T0 + 13.5 * 3600);
+  assert.ok(late.score < best[0].score / 2, `${late.score}`);
+  assert.ok(late.why.some(x => /^thunderstorm .* on the high part/.test(x)), late.why.join('; '));
+  const always = await weather(route, () => ({ weather_code: 95 })).hazards(route, tl, T0 + 10 * 3600);
+  assert.match(always.warnings[0].text, /No earlier start that day/);
+  assert.deepStrictEqual((await w.hazards(route, tl, T0 + 40 * 864e2)).warnings, []);  // past the forecast: nothing is said
 });
