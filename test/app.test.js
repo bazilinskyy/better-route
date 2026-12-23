@@ -7,14 +7,15 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const http = require('http');
-const { create, fileName } = require('../app');
+const { spawnSync } = require('child_process');
+const { create, fileName, webAddress } = require('../app');
 const routes = require('../route');
 const { decode } = require('../fit');
 
 const PTS = Array.from({ length: 11 }, (_, i) => [45 + i * 0.01, 6, 500 + i * 10]);
 const NOW = Date.parse('2026-07-14T00:00:00Z');
 
-async function setup(t) {
+async function setup(t, more = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'br-app-'));
   const timeline = (r, start) => ({ t: r.km.map(k => start + Math.round(k * 200)), breaks: [{ km: 8, at: start + 1000, minutes: 20 }] });
   const calls = [];
@@ -28,7 +29,8 @@ async function setup(t) {
       bestStart: async (_r, _t, { from }) => [{ start: from, score: 0.7, why: [] }] },
     fresh: { novelty: () => ({ share: 1, newKm: 11, totalKm: 11, fresh: [], stretches: [{ from: 0, to: 10, km: 11 }] }) },
     suggest: { start: q => { if (!q.sport) throw Object.assign(new Error('sport?'), { status: 400 }); return { id: 'j1' }; }, view: id => (id === 'j1' ? { id, state: 'running', results: [] } : null),
-      result: (id, n) => (id === 'j1' && n === 0 ? { name: 'A', sport: 'ride', pts: PTS, km: PTS.map((_, i) => i) } : null), stop: id => id === 'j1' }
+      result: (id, n) => (id === 'j1' && n === 0 ? { name: 'A', sport: 'ride', pts: PTS, km: PTS.map((_, i) => i) } : null), stop: id => id === 'j1' },
+    ...more
   });
   const server = app.listen(0, '127.0.0.1');
   await new Promise(done => server.on('listening', done));
@@ -113,7 +115,51 @@ test('the page allows only its own scripts, and another host name is refused', a
   const { base, port } = await setup(t);
   const page = await fetch(base), html = await page.text();
   assert.match(page.headers.get('content-security-policy'), /script-src 'self' https:\/\/cdnjs\.cloudflare\.com\/ajax\/libs\/leaflet\/1\.9\.4\//);
+  assert.match(page.headers.get('content-security-policy'), /form-action 'self'/);
   assert.doesNotMatch(html, /<script(?![^>]* src=)/);
   const status = await new Promise(done => http.get({ port, host: '127.0.0.1', path: '/routes/', headers: { host: 'evil.example' } }, r => { r.resume(); done(r.statusCode); }));
   assert.strictEqual(status, 403);
+});
+
+test('the link to cairn: only a web address, and none by default', async t => {
+  assert.deepStrictEqual((await (await setup(t)).ask('config')).json, { cairn_url: '', signed_in: false });
+  assert.strictEqual((await (await setup(t, { cairnUrl: 'https://cairn.example.com' })).ask('config')).json.cairn_url, 'https://cairn.example.com/');
+  assert.strictEqual(webAddress('http://127.0.0.1:1234/x'), 'http://127.0.0.1:1234/x');
+  for (const bad of ['javascript:alert(1)', 'cairn.example.com', '//cairn.example.com', 7]) assert.throws(() => webAddress(bad), /cairn_url/);
+});
+
+test('a change asked for by another site is refused', async t => {
+  const { base } = await setup(t);
+  const from = async (site, method) => (await fetch(`${base}api/routes/none`, { method, headers: { 'Sec-Fetch-Site': site } })).status;
+  assert.strictEqual(await from('cross-site', 'DELETE'), 403);
+  assert.strictEqual(await from('same-origin', 'DELETE'), 404);
+  assert.strictEqual(await from('cross-site', 'GET'), 404);
+});
+
+// main() in a copy of the program, with a config and secret of its own; it must stop before it listens
+test('it does not start open to other machines without a usable password', t => {
+  const from = path.join(__dirname, '..'), dir = fs.mkdtempSync(path.join(os.tmpdir(), 'br-main-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  for (const f of fs.readdirSync(from)) if (f.endsWith('.js') || f === 'default.config') fs.copyFileSync(path.join(from, f), path.join(dir, f));
+  fs.symlinkSync(path.join(from, 'node_modules'), path.join(dir, 'node_modules'));
+  const start = (config, secret) => {
+    fs.writeFileSync(path.join(dir, 'config'), JSON.stringify({ port: 0, cairn_dir: dir, ...config }));
+    fs.rmSync(path.join(dir, 'secret'), { force: true });
+    if (secret !== undefined) fs.writeFileSync(path.join(dir, 'secret'), secret);
+    const r = spawnSync(process.execPath, ['app.js'], { cwd: dir, encoding: 'utf8', timeout: 15000 });
+    assert.strictEqual(r.status, 1, r.stdout);
+    assert.doesNotMatch(r.stdout, /better-route on/);
+    return r.stderr;
+  };
+  const open = { host: '0.0.0.0' };
+  assert.match(start(open), /no usable password/);
+  assert.match(start({ host: '' }), /no usable password/);
+  for (const secret of ['{}', '{"password": ""}', '{"passwords": []}', '{"passwords": ["", 5, null]}', '{"Password": "x"}']) assert.match(start(open, secret), /no usable password/);
+  assert.match(start(open, '{"password": 1234}'), /is ignored[^]*no usable password/);
+  assert.match(start(open, '["x"]'), /secret must be/);
+  const broken = start({}, '{"password": sesame}');
+  assert.match(broken, /not valid JSON/);
+  assert.doesNotMatch(broken, /sesame/);
+  assert.match(start({ login_days: 'x' }), /login_days/);
+  assert.match(start({ cairn_url: 'javascript:1' }), /cairn_url/);
 });

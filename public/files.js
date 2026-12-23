@@ -10,6 +10,7 @@
   // as BR.api, for an answer that is a file
   async function fetchFile(url, method, body) {
     const res = await fetch(`api/${url}`, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    await BR.signedIn(res);
     if (!res.ok) {
       const d = await res.json().catch(() => null);
       throw Object.assign(new Error((d && d.error) || `The planner does not answer (${res.status}), try again`), { status: res.status });

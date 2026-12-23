@@ -131,12 +131,13 @@ function create({ getJSON = fetchJSON, dataDir, userAgent, spacing = SPACING_MS 
     let names = [];
     try { names = fs.readdirSync(routeDir).filter(f => f.endsWith('.json')); } catch (_) {}
     return names.map(f => readJSON(path.join(routeDir, f))).filter(Boolean)
-      .map(r => ({ id: r.id, name: r.name, sport: r.sport, length: r.km[r.km.length - 1], gain: r.gain, created: r.created }))
+      .map(r => ({ id: r.id, name: r.name, sport: r.sport, length: r.km[r.km.length - 1], gain: r.gain, created: r.created, ...(r.auto ? { auto: true } : {}) }))
       .sort((a, b) => b.created.localeCompare(a.created));
   }
 
   // save({ name, sport, pts, waypoints }) makes a new route; with the id of a saved one, changes what is given.
-  // km, gain and loss are worked out from pts (waypoints may be empty: a route from a file)
+  // km, gain and loss are worked out from pts (waypoints may be empty: a route from a file). auto: true marks a route
+  // saved by itself, false takes the mark off, left out it stays as it was
   function save(input = {}) {
     const old = input.id === undefined ? null : get(input.id);
     if (input.id !== undefined && !old) throw fail(404, 'no such route');
@@ -153,6 +154,7 @@ function create({ getJSON = fetchJSON, dataDir, userAgent, spacing = SPACING_MS 
       name, sport: r.sport, waypoints, pts, km: distances(pts), ...climbing(pts),
       created: old ? old.created : new Date().toISOString()
     };
+    if (typeof input.auto === 'boolean' ? input.auto : old && old.auto) saved.auto = true;
     writeJSON(fileOf(saved.id), saved);
     return saved;
   }

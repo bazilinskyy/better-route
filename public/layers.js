@@ -1,7 +1,7 @@
 'use strict';
-// More on the map: cairn's climbs as small markers with a link to their pages in cairn, the signed cycling, mountain
-// bike and hiking routes (Waymarked Trails) and OpenStreetMap's public GPS traces as layers to switch on, and the line
-// of the route coloured by the weather on it or by where you have not been.
+// More on the map: cairn's climbs as small markers with a link to their pages in cairn (when config "cairn_url" is
+// set), the signed cycling, mountain bike and hiking routes (Waymarked Trails) and OpenStreetMap's public GPS traces as
+// layers to switch on, and the line of the route coloured by the weather on it or by where you have not been.
 
 (() => {
   const { map } = BR, KEY = 'better-route-layers';
@@ -34,7 +34,7 @@
       go.addEventListener('click', () => { map.closePopup(); BR.addWaypoint([c.lat, c.lon]); });
       L.circleMarker([c.lat, c.lon], { renderer, radius: 7, color: '#fff', weight: 2, fillColor: '#e8590c', fillOpacity: 1, bubblingMouseEvents: false })
         .bindPopup(() => BR.el('div', { className: 'climb' }, BR.el('strong', { textContent: label }),
-          BR.el('a', { href: `/#climb=${encodeURIComponent(c.id)}`, textContent: 'Its page in cairn' }), go), { autoPanPaddingTopLeft: [10, 115] })
+          BR.cairn ? BR.el('a', { href: new URL(`#climb=${encodeURIComponent(c.id)}`, BR.cairn).href, textContent: 'Its page in cairn' }) : null, go), { autoPanPaddingTopLeft: [10, 115] })
         .addTo(climbs);
     }
   }

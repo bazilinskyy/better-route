@@ -36,11 +36,19 @@ const BR = (() => {
 
   BR.hover = i => document.dispatchEvent(new CustomEvent('routehover', { detail: i }));
 
-  // relative: the app may be passed on under its path by another server
+  // an answer that says the login is over: to the login page and back here (the route is kept); never settles then, so
+  // nothing is shown as failed while the page leaves
+  BR.signedIn = async res => {
+    if (res.status !== 401 || !res.headers.get('X-Better-Route-Login')) return;
+    location.href = `login?next=${encodeURIComponent(location.pathname + location.search)}`;
+    await new Promise(() => {});
+  };
+
   BR.api = async (url, method = 'GET', body) => {
     const res = await fetch(`api/${url}`, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body && JSON.stringify(body) });
+    await BR.signedIn(res);
     const data = await res.json().catch(() => null);
-    // an answer that is not ours (cairn's or the tunnel's own page) says little to you
+    // an answer that is not ours (the tunnel's own page) says little to you
     if (!res.ok || data === null) throw Object.assign(new Error((data && data.error) || `The planner does not answer (${res.status}), try again`), { status: res.status });
     return data;
   };
@@ -101,6 +109,15 @@ const BR = (() => {
   document.querySelectorAll('#tabs button').forEach(b => b.addEventListener('click', () => BR.openPanel(b.dataset.panel)));
   document.getElementById('summary').addEventListener('click', () => BR.fold(!document.getElementById('sheet').classList.contains('folded')));
   BR.openPanel('profile');
+
+  // the links that depend on the server's settings: cairn's address (config "cairn_url") and "Sign out"
+  BR.cairn = '';
+  BR.api('config').then(c => {
+    BR.cairn = c.cairn_url;
+    const home = document.getElementById('home');
+    if (BR.cairn) { home.href = BR.cairn; home.hidden = false; }
+    document.getElementById('signout').hidden = !c.signed_in;
+  }).catch(() => { /* neither link is shown */ });
 
   return BR;
 })();

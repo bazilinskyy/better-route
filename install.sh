@@ -15,7 +15,7 @@
 #      user's GUI session. The agent starts now and at every login, and launchd restarts it if it exits.
 #   7. Waits up to 20 seconds for http://127.0.0.1:<port>/routes/api/health to answer, then prints the address,
 #      or the last 20 lines of the log and exits with status 1.
-#   8. Prints the three steps that make it reachable through the sister app (cairn). It does not do them.
+#   8. Prints how to make it reachable from elsewhere, with a password. It does not do it.
 #
 # Usage:
 #   ./install.sh               install or update (safe to run again)
@@ -115,11 +115,13 @@ fi
 
 echo "better-route is running on http://127.0.0.1:$PORT/routes/"
 
-# 8. what to do by hand to reach it through the sister app
+# 8. what to do by hand to reach it from elsewhere
 cat <<EOF
 
-To reach better-route through cairn (the sister app), do these steps yourself:
-  1. Add  "routes_url": "http://127.0.0.1:$PORT"  to the config of cairn in ~/repos/contrail/config.
-  2. Merge cairn's own better-route branch there (it holds the /routes/ pass-through); cairn restarts itself.
-  3. Open /routes/ in cairn, from another machine, and check that it asks for cairn's password first.
+It answers only on this Mac. To open it from elsewhere, do these steps yourself (README, "From anywhere"):
+  1. Put  {"password": "..."}  in the file $ROOT/secret and run: chmod 600 $ROOT/secret
+  2. In $ROOT/config set "host" to "0.0.0.0" and add your tunnel's host name to "hosts".
+  3. Restart it: launchctl kickstart -k $TARGET
+  4. Point an HTTPS tunnel or reverse proxy at http://<this Mac's network address>:$PORT, not at 127.0.0.1.
+  5. Open it from another machine and check that it asks for the password.
 EOF

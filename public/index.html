@@ -24,7 +24,7 @@
         <button type="button" id="undo">Undo</button>
         <button type="button" id="clear">Clear</button>
         <button type="button" id="locate">Locate</button>
-        <a id="home" href="/" title="Back to cairn">cairn</a>
+        <a id="home" title="Back to cairn" hidden>cairn</a>
       </div>
     </div>
     <div id="status" role="status" hidden><span id="status-text"></span><button type="button" id="retry" hidden>Retry</button></div>
@@ -52,6 +52,7 @@
         </form>
         <div id="import"></div>
         <ul id="saved-list"></ul>
+        <p id="signout" class="note" hidden><a href="logout">Sign out</a></p>
       </div>
       <div class="panel" id="panel-suggestions"><div id="suggestions"></div></div>
     </div>

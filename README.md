@@ -6,7 +6,8 @@ It can also suggest routes for a bad-weather day, over roads you have not ridden
 export a route to a Garmin watch.
 
 It reads the recorded activities of the sister app Cairn, read-only, to learn your speed and breaks and to know
-which roads you have already used. It runs on your own computer and has no login of its own.
+which roads you have already used. It runs on your own computer, and asks for a password
+from anywhere else.
 
 ## What it does
 
@@ -26,13 +27,18 @@ which roads you have already used. It runs on your own computer and has no login
   only requests whose host name is `localhost`, `127.0.0.1`, `[::1]` or a name listed in `hosts` (this stops
   other web sites from reading the routes through the browser). It keeps the last routes in memory, so a phone
   does not send thousands of points again. Only Express is a dependency.
+- `auth.js`: the login for requests from other machines: a password, a signed cookie and limits on guessing. It
+  stores nothing on disk.
 - `cairn.js`: the one module that knows Cairn's files. It reads Cairn's activities, timed tracks, climbs and
   stays, and loads Cairn's helper modules (`ground.js`, `ascents.js`, `efforts.js`) from the Cairn checkout.
   It never writes into Cairn's folder. Files are read again only when their time or size changes.
 - `route.js`: routing with the public BRouter server at `brouter.de`. Ride uses the `fastbike` profile, Run
   `hiking-beta` and Trail `hiking-mountain`. Requests are spaced by 1.1 seconds, sent with an identifying
   User-Agent, and every answer is cached in `data/cache/brouter/`, so the same route is asked for once. Saved routes
-  are one JSON file each in `data/routes/`.
+  are one JSON file each in `data/routes/`. The page saves the route you are working on by itself, about two seconds
+  after its last change, under a made-up name such as "Ride 42 km, 23 Dec 14:05" (marked "auto" in the Saved list).
+  Typing a name and pressing Save makes it a named route. A named route is never overwritten by itself: changing
+  one makes a new automatic route.
 - `style.js`: your speed and breaks. It learns speed as a function of gradient from your timed rides (and a fixed
   curve for running and walking, which have no timed tracks yet), adds a slowdown for bends, for tiredness on
   climbs, and for the start and end of an outing, and places short and long breaks. `timeline()` gives the time at
@@ -89,12 +95,14 @@ The settings are in `default.config`. A file named `config` beside it overrides 
 
 | Key | Default | Meaning |
 |---|---|---|
-| `host` | `127.0.0.1` | The address to listen on. Keep it on this computer. |
+| `host` | `127.0.0.1` | The address to listen on. With any address other machines can reach, such as `0.0.0.0`, it starts only if there is a password. |
 | `port` | `2275` | The port to listen on. |
 | `cairn_dir` | `~/repos/contrail` | The folder of the Cairn checkout (read only). |
 | `data_dir` | `data` | Where routes, caches and the style model are kept, relative to this folder unless absolute. |
 | `user_agent` | a short description with the repository's address | The identifying User-Agent sent to BRouter, Open-Meteo and Overpass. Change it to your own name or address if you like. |
 | `hosts` | `[]` | Extra host names the server accepts, besides `localhost`, `127.0.0.1` and `[::1]`. |
+| `login_days` | `30` | How many days a login lasts after the last visit (at most 400). |
+| `cairn_url` | empty | The web address of your Cairn (http or https). When set, the page links to it. |
 
 ## Run it as a service on a Mac
 
@@ -113,19 +121,60 @@ The log is `~/Library/Logs/better-route.log`.
 `./install.sh --uninstall` stops the service and removes the plist. It leaves the repository, `config`, `data/`
 and the log. Delete those by hand if you no longer want them.
 
-## Behind Cairn's login
+## From anywhere: a password and a tunnel
 
-better-route listens on 127.0.0.1 only, and everything is served under `/routes/`. It has no login of its own, so
-do not open its port to a network or point a tunnel at it directly.
+By default better-route answers only on its own computer. To open it from elsewhere:
 
-Cairn can pass `/routes/` through to better-route behind its own password. For that, add this to Cairn's config
-(a change on Cairn's `better-route` branch):
+1. Put a password in a file named `secret` beside `default.config`, and run `chmod 600 secret`. The file is not
+   committed. A password must be in quotes; one that is empty or not in quotes is ignored.
 
-```json
-"routes_url": "http://127.0.0.1:2275"
+   ```json
+   { "password": "a long password of your own" }
+   ```
+
+   For several passwords, for example one for each person, give a list. Any of them signs in.
+
+   ```json
+   { "passwords": ["a long password of your own", "another long one"] }
+   ```
+
+2. In `config`, listen on the network and name the host you will use:
+
+   ```json
+   { "host": "0.0.0.0", "hosts": ["routes.example.com"] }
+   ```
+
+3. Restart it. As a service: `launchctl kickstart -k gui/$(id -u)/nl.tue.better-route`.
+4. Point any HTTPS tunnel or reverse proxy at `http://<the Mac's network address>:2275`. Do not point it at
+   `127.0.0.1`: some proxies then look the same as the computer itself, which needs no password.
+5. Open `https://routes.example.com/routes/` from another machine and check that it asks for the password.
+
+If `host` can be reached by other machines and there is no usable password, better-route prints an error and does not start.
+
+Use HTTPS from outside. Plain `http` on your own network works too (add the Mac's network address to `hosts`), but
+then the password crosses that network unencrypted.
+
+**Who needs the password.** Everyone, except a browser or program on the Mac itself that opens `127.0.0.1` or
+`localhost` directly. A request that carries a proxy's headers (`Cf-Connecting-Ip`, `X-Forwarded-For`, `Forwarded` and
+similar) needs it, even when the tunnel program runs on the same Mac.
+
+**How long a login lasts.** 30 days after the last visit (`login_days`). "Sign out" is at the bottom of the Saved
+panel; it also clears the route kept in that browser. Changing or removing a password
+and restarting ends the logins made with it, and leaves those made with the others.
+
+**Limits on guessing.** 5 wrong passwords from one address, or 30 in all, within 15 minutes block further tries for 15
+minutes. 20 wrong passwords in all within a day lock new logins from elsewhere until those are a day old. The
+counts are shared by all passwords. Browsers that are signed in keep working. This means a stranger can lock you out of signing in, so choose a long password and
+unlock when needed. The addresses are told apart by `Cf-Connecting-Ip`; behind a tunnel or proxy that does not send
+it, all visitors count as one address.
+
+To unlock at once, run this on the Mac, or restart better-route:
+
+```
+curl -X POST http://127.0.0.1:2275/routes/login/unlock
 ```
 
-Then `/routes/` on Cairn reaches better-route, and Cairn's login protects it.
+Sign-ins, wrong passwords and blocks are written to the log.
 
 ## API
 
@@ -134,6 +183,7 @@ All routes are under `/routes/api/`. Answers are JSON, except the exports.
 | Method and path | What it does |
 |---|---|
 | GET `/health` | Checks that the server runs, and counts Cairn's activities, tracks and climbs. |
+| GET `/config` | What the page needs of the settings: Cairn's address, and whether you signed in. |
 | POST `/plan` | Routes through waypoints for a sport. Returns the route with its key. |
 | GET `/routes` | Lists the saved routes. |
 | POST `/routes` | Saves a route under a name. |
@@ -152,6 +202,8 @@ All routes are under `/routes/api/`. Answers are JSON, except the exports.
 | GET `/suggestions/:id` | The progress and the results so far of a search. |
 | GET `/suggestions/:id/:n` | Result number `n` of a search. |
 | DELETE `/suggestions/:id` | Stops a search with the results it has. |
+
+Without a login, a request from another machine gets status 401 with the header `X-Better-Route-Login: 1`.
 
 A route in a request can be given by its key, as a route `{ sport, pts }`, or by the id of a saved route.
 
@@ -176,7 +228,7 @@ import call of the API. Only GPX can be imported; FIT files cannot be read back 
 
 `data/`, `config` and `secret` are not committed (see `.gitignore`). `data/` holds your activities' derived
 data, tracks, saved routes and caches. The repository holds no personal data: its settings are the defaults in
-`default.config`, and your own values go in `config`.
+`default.config`, and your own values go in `config` and `secret`.
 
 ## Limits
 
@@ -187,4 +239,4 @@ data, tracks, saved routes and caches. The repository holds no personal data: it
 - Suggestions use BRouter's public server and Overpass, and take a minute or two. They can be slow or fail when those servers are busy.
 - Routing is by BRouter's profiles only. better-route has no routing engine of its own.
 - There is no direct upload to Garmin Connect. Routes go to the watch through GPX or FIT files, as above.
-- The page is for one user on one computer. There are no accounts.
+- There are no accounts: everyone who signs in sees and changes the same routes, whichever password they used.

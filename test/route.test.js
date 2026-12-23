@@ -88,3 +88,21 @@ test('save, list, get, change and remove', async t => {
   assert.strictEqual(route.remove(saved.id), false);
   assert.deepStrictEqual(route.list(), []);
 });
+
+test('auto marks a route saved by itself', t => {
+  const { route } = setup(t);
+  const pts = [[50, 10, 100], [50.005, 10, 110]];
+  const listed = id => route.list().find(r => r.id === id);
+  const made = route.save({ name: 'Ride 1 km', sport: 'ride', pts, auto: true });
+  assert.strictEqual(made.auto, true);
+  assert.strictEqual(route.get(made.id).auto, true);
+  assert.strictEqual(listed(made.id).auto, true);
+  assert.strictEqual(route.save({ id: made.id, pts }).auto, true);  // not sent: kept
+  const named = route.save({ id: made.id, name: 'Loop', auto: false });
+  assert.ok(!('auto' in named));
+  assert.ok(!('auto' in route.get(made.id)));
+  assert.ok(!('auto' in listed(made.id)));
+  assert.ok(!('auto' in route.save({ id: made.id, name: 'Still named' })));
+  assert.strictEqual(route.save({ id: made.id, auto: true }).auto, true);
+  for (const auto of [undefined, false, 'yes', 1]) assert.ok(!('auto' in route.save({ name: 'x', sport: 'ride', pts, auto })));
+});

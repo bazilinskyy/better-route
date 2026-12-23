@@ -1,0 +1,11 @@
+/* The login form (auth.js); the one file served without a login. */
+:root { color-scheme: light dark; --bg: #f1f3f4; --box: #ffffff; --text: #1f2326; --line: #d5d9dd; --accent: #1f6feb; --error: #c62828; }
+@media (prefers-color-scheme: dark) { :root { --bg: #16191c; --box: #23282d; --text: #e8eaed; --line: #353b41; --accent: #1f6feb; --error: #ff6b6b; } }
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--text); font: 16px/1.4 system-ui, sans-serif; }
+form { width: min(320px, calc(100vw - 32px)); padding: 28px 24px; border-radius: 14px; background: var(--box); box-shadow: 0 2px 12px #0002; }
+h1 { margin: 0 0 16px; font-size: 20px; }
+p { margin: 0 0 12px; color: var(--error); }
+input, button { font: inherit; width: 100%; min-height: 44px; padding: 10px; border-radius: 10px; }
+input { margin-bottom: 12px; border: 1px solid var(--line); background: var(--bg); color: inherit; }
+button { border: 0; background: var(--accent); color: #fff; cursor: pointer; }

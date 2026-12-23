@@ -85,6 +85,7 @@ progress { width: 100%; accent-color: var(--accent); }
 #saved-list .open { flex: 1; border: 0; text-align: left; padding: 4px 8px; }
 #saved-list small { display: block; color: var(--muted); }
 #saved-list .current { background: var(--surface); }
+#saved-list .auto small::before { content: 'auto'; margin-right: 6px; padding: 0 5px; border: 1px solid var(--line); border-radius: 6px; font-size: 12px; color: var(--muted); }
 #saved-list p { color: var(--muted); }
 
 @media (min-width: 800px) {

@@ -1,10 +1,11 @@
 'use strict';
-// better-route: a route planner for cycling, running and trail running. Express on this computer only (config "host",
-// "port"), with the pages and the API all under /routes/, so cairn can pass that path on unchanged behind its login;
-// the page therefore uses relative addresses only. create() builds the app from its modules (the tests give fakes);
-// run as a program, this file reads the config (default.config, overridden by an untracked config), makes the modules
-// and listens: cairn.js (cairn's data, read-only), route.js (routing, saved routes), style.js (your speed and breaks),
-// wx.js (weather), fresh.js (new roads), popular.js (signed routes), suggest.js, gpx.js and fit.js.
+// better-route: a route planner for cycling, running and trail running. Express, on this computer only unless config
+// "host" says otherwise, with the pages and the API all under /routes/; the page uses relative addresses only. From
+// elsewhere it asks for a password of the untracked file secret (auth.js). create() builds the app from its modules
+// (the tests give fakes); run as a program, this file reads the config (default.config, overridden by an untracked
+// config), makes the modules and listens: auth.js (the login), cairn.js (cairn's data, read-only), route.js (routing,
+// saved routes), style.js (your speed and breaks), wx.js (weather), fresh.js (new roads), popular.js (signed routes),
+// suggest.js, gpx.js and fit.js.
 //
 // A route is named in a request by its key (the hash every answer with a route carries), so a phone need not send its
 // thousands of points again; the server keeps the last ones in memory and answers 409 when it no longer has it, and
@@ -16,6 +17,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { PROFILES, distances, climbing } = require('./route');
+const auths = require('./auth');
 const starts = require('./starts');
 const gpx = require('./gpx');
 const fit = require('./fit');
@@ -28,30 +30,48 @@ const MAX_POINTS = 40;  // course points in an export
 
 const fail = (status, message) => Object.assign(new Error(message), { status });
 
-// What the page may load and run. Cairn sends this on beside its own rules: the page shares cairn's address, so a
-// script smuggled into it could use cairn's API; only our own files and this one Leaflet run.
+// What the page may load and run: only our own files and this one Leaflet, so a script smuggled into it does not run.
 const LEAFLET = 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/';
 const CSP = ["default-src 'none'", `script-src 'self' ${LEAFLET}`, `style-src 'self' ${LEAFLET}`, "connect-src 'self'",
   `img-src 'self' data: ${LEAFLET} https://tile.openstreetmap.org https://*.tile.opentopomap.org https://tile.waymarkedtrails.org https://gps.tile.openstreetmap.org`,
-  "form-action 'none'", "base-uri 'none'", "frame-ancestors 'none'"].join('; ');
+  "form-action 'self'", "base-uri 'none'", "frame-ancestors 'none'"].join('; ');
 
 // a name as a file name any system takes, in plain letters
 const fileName = name => String(name || '').normalize('NFKD').replace(/[̀-ͯ]/g, '').replace(/[^A-Za-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'route';
 
-function create({ cairn, route, style, wx, fresh, suggest, hosts = [], log = console.error, now = () => Date.now() }) {
+// cairn's address for the page's links to it, or '' for none; only a web address, as it becomes a link
+function webAddress(text) {
+  if (text === undefined || text === '') return '';
+  let u = null;
+  try { u = new URL(text); } catch (_) { /* said below */ }
+  if (!u || !['http:', 'https:'].includes(u.protocol)) throw new Error('cairn_url must be an http or https address, or empty');
+  return u.href;
+}
+
+// auth: from auth.js; without one, only this computer is answered
+function create({ cairn, route, style, wx, fresh, suggest, auth = auths.create(), cairnUrl = '', hosts = [], log = console.error, now = () => Date.now() }) {
+  const home = webAddress(cairnUrl);
   const when = starts.create({ wx, style, now });
   const app = express();
   app.disable('x-powered-by');
 
   // Only requests for this computer's own names (config "hosts" adds more): a site whose name was pointed at 127.0.0.1
   // must not read the routes (DNS rebinding)
-  const HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', ...hosts].map(h => String(h).toLowerCase()));
+  const HOSTS = new Set([...auths.LOCAL_HOSTS, ...hosts].map(h => String(h).toLowerCase()));
   app.use((req, res, next) => {
-    const host = String(req.headers.host || '').toLowerCase().replace(/:\d+$/, '');
-    if (!HOSTS.has(host)) return res.status(403).send('Unknown host name (add it to "hosts" in config)');
+    if (!HOSTS.has(auths.hostOf(req))) return res.status(403).send('Unknown host name (add it to "hosts" in config)');
     res.set({ 'Content-Security-Policy': CSP, 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'strict-origin-when-cross-origin' });
     next();
   });
+
+  // another site may not change anything here in your name
+  app.use((req, res, next) => {
+    const reads = ['GET', 'HEAD', 'OPTIONS'].includes(req.method);
+    if (!reads && req.headers['sec-fetch-site'] === 'cross-site') return res.status(403).json({ error: 'not from another site' });
+    next();
+  });
+
+  app.use(auth.middleware);  // before everything below: nothing is served without a login
 
   // --- routes by their key ---
 
@@ -109,6 +129,8 @@ function create({ cairn, route, style, wx, fresh, suggest, hosts = [], log = con
   api.get('/health', (_req, res) => res.json({
     ok: true, cairn: { activities: cairn.activities().length, tracks: cairn.trackIds().length, climbs: cairn.climbs().length }
   }));
+  // what the page shows beside the map: the link to cairn, and "Sign out" for who signed in (this computer did not)
+  api.get('/config', (req, res) => res.json({ cairn_url: home, signed_in: req.signedIn === true }));
   api.post('/plan', wrap(async (req, res) => {
     const { waypoints, sport, alternative } = req.body || {};
     res.json(keyed(await route.plan(waypoints, sport, { alternative })));
@@ -197,30 +219,45 @@ function create({ cairn, route, style, wx, fresh, suggest, hosts = [], log = con
   return app;
 }
 
-module.exports = { create, fileName };
+module.exports = { create, fileName, webAddress };
 
 // --- run as a program ---
+
+const stop = message => { console.error(`[error] ${message}`); process.exit(1); };
 
 function loadJSON(name, required) {
   let raw;
   try {
     raw = fs.readFileSync(path.join(__dirname, name), 'utf8');
-  } catch (_) {
-    if (!required) return {};
-    console.error(`[error] ${name} not found`);
-    process.exit(1);
+  } catch (e) {
+    if (e.code === 'ENOENT' && !required) return {};
+    stop(e.code === 'ENOENT' ? `${name} not found` : `${name} cannot be read: ${e.code}`);
   }
   try {
     return JSON.parse(raw);
   } catch (e) {
-    console.error(`[error] ${name} is not valid JSON: ${e.message}`);
-    process.exit(1);
+    stop(`${name} is not valid JSON${name === 'secret' ? '' : `: ${e.message}`}`);  // the message quotes the file
   }
 }
 
 function main() {
   const config = { ...loadJSON('default.config', true), ...loadJSON('config') };
   const dataDir = path.resolve(__dirname, config.data_dir.replace(/^~(?=\/|$)/, os.homedir())), userAgent = config.user_agent;
+
+  // the login first: with something wrong here, do not listen at all
+  const secret = loadJSON('secret');
+  let auth, cairnUrl;
+  if (!secret || typeof secret !== 'object' || Array.isArray(secret)) stop('secret must be as {"password": "..."} or {"passwords": ["...", "..."]}');
+  const { password, passwords } = secret;
+  if ([password].concat(passwords).some(p => p !== undefined && (typeof p !== 'string' || !p))) console.error('[init] secret: a password that is empty or not text in quotes is ignored');
+  try {
+    auth = auths.create({ password, passwords, days: config.login_days, log: console.log });
+    cairnUrl = webAddress(config.cairn_url);
+  } catch (e) { stop(e.message); }
+  if (!auth.on && config.host !== 'localhost' && !auths.loopback(config.host)) {
+    stop(`host is ${config.host || 'not set'}, which other machines can reach, but there is no usable password: put {"password": "..."} in the file secret, or set host to 127.0.0.1`);
+  }
+
   const cairn = require('./cairn').create({ dir: config.cairn_dir });
   const route = require('./route').create({ dataDir, userAgent });
   const style = require('./style').create({ cairn, dataDir });
@@ -233,12 +270,12 @@ function main() {
   const warm = () => { for (const work of [style.fit, fresh.build]) try { work(); } catch (e) { console.error(`[init] ${e.message}`); } };
   setInterval(warm, 10 * 60e3).unref();
 
-  create({ cairn, route, style, wx, fresh, suggest, hosts: config.hosts || [] })
+  create({ cairn, route, style, wx, fresh, suggest, auth, cairnUrl, hosts: config.hosts || [] })
     .listen(config.port, config.host, () => {
-      console.log(`[init] better-route on http://${config.host}:${config.port}/routes/`);
+      console.log(`[init] better-route on http://${config.host}:${config.port}/routes/ (${auth.on ? 'with a password from elsewhere' : 'no password: this computer only'})`);
       setTimeout(warm, 500);
     })
-    .on('error', e => { console.error(`[error] ${e.message}`); process.exit(1); });
+    .on('error', e => stop(e.message));
 }
 
 if (require.main === module) main();
