@@ -192,9 +192,9 @@ const BR = (() => {
     document.querySelectorAll('.panel').forEach(p => p.classList.toggle('open', p.id === `panel-${name}`));
     document.querySelectorAll('#tabs button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.panel === name)));
     document.getElementById('sheet-body').scrollTop = 0;
-    BR.fold(false);
     if (shown && shown !== name && !stepping) try { history.pushState({ panel: name }, '', `#${name}`); } catch (_) { /* a page that may not */ }
     shown = name;
+    BR.fold(false);
   };
   // the panel the address names (the first one when it names none), opened as a tap on its tab, so that it loads
   function step() {
@@ -214,13 +214,20 @@ const BR = (() => {
   }, true);
   // iOS can leave the page pushed up after the keyboard closes, with the map and the tabs out of reach
   addEventListener('focusout', () => setTimeout(() => { if (!/^(INPUT|SELECT|TEXTAREA)$/.test((document.activeElement || {}).tagName || '')) scrollTo(0, 0); }, 100));
+  // folded, the sheet is its summary and tabs only and the map has the screen: by Close, the summary, or the open tab
+  const isFolded = () => document.getElementById('sheet').classList.contains('folded');
   BR.fold = folded => {
     document.getElementById('sheet').classList.toggle('folded', folded);
     document.getElementById('summary').setAttribute('aria-expanded', String(!folded));
+    document.getElementById('fold').hidden = folded;
+    document.querySelectorAll('#tabs button').forEach(b => b.setAttribute('aria-pressed', String(!folded && b.dataset.panel === shown)));
   };
+  document.getElementById('fold').addEventListener('click', () => BR.fold(true));
 
-  document.querySelectorAll('#tabs button').forEach(b => b.addEventListener('click', () => BR.openPanel(b.dataset.panel)));
-  document.getElementById('summary').addEventListener('click', () => BR.fold(!document.getElementById('sheet').classList.contains('folded')));
+  document.querySelectorAll('#tabs button').forEach(b => b.addEventListener('click', e => {
+    if (e.isTrusted && b.dataset.panel === shown && !isFolded()) BR.fold(true); else BR.openPanel(b.dataset.panel);
+  }));
+  document.getElementById('summary').addEventListener('click', () => BR.fold(!isFolded()));
   BR.openPanel('profile');
 
   // the links that depend on the server's settings: cairn's address (config "cairn_url") and "Sign out"

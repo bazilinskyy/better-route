@@ -1,4 +1,4 @@
-/* Phone first: the map fills the screen, the sheet lies at the bottom (tap its summary to fold it away). Wider screens
+/* Phone first: the map fills the screen, the sheet lies at the bottom (Close, its summary or the open tab folds it away). Wider screens
    get the same layout with a lower sheet and smaller controls. Light and dark follow the system. */
 :root { --bg: #ffffff; --surface: #f1f3f4; --text: #1f2326; --muted: #60676d; --line: #d5d9dd; --accent: #1f6feb; --route: #d6336c; --fill: #d6336c33;
   --paved: #5c6770; --gravel: #c99a2e; --rough: #8d4a1f; --unknown: #c3c8cd;
@@ -32,9 +32,10 @@ button[aria-pressed="true"] { background: var(--accent); border-color: var(--acc
 #sheet.folded { height: auto; }
 #sheet.folded #sheet-body { display: none; }
 #sheet-head { display: flex; flex-wrap: wrap; gap: 4px; padding: 6px 8px; border-bottom: 1px solid var(--line); }
-#summary { flex: 1 1 100%; border: 0; text-align: left; font-weight: 600; }
+#summary { flex: 1 1 0; min-width: 0; border: 0; text-align: left; font-weight: 600; }
+#fold { flex: none; }
 #summary::before { content: ''; display: block; width: 40px; height: 4px; margin: 0 auto 4px; border-radius: 2px; background: var(--line); }
-#tabs { display: flex; gap: 4px; flex: 1; }
+#tabs { display: flex; gap: 4px; flex: 1 1 100%; }
 #tabs button { flex: 1; }
 #sheet-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .panel { display: none; padding: 8px; }
