@@ -2,7 +2,7 @@
 // Turning on the briefing as a notification, at the bottom of the Tomorrow panel (#notify): one button for this phone or
 // browser, a test once it is on, and in words why not where it cannot be done. The server sends (push.js), the worker
 // shows (sw.js). On an iPhone or iPad only a page added to the Home Screen can be notified (iOS 16.4 and later). Also
-// here: opening the Tomorrow panel when the worker says a notification was tapped (tomorrow.js does it for #tomorrow).
+// here: opening the Tomorrow panel when the worker says a notification was tapped (state.js does it for the address #tomorrow).
 
 (() => {
   const PANEL = 'tomorrow';

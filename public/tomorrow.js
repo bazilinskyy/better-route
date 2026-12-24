@@ -156,8 +156,5 @@
 
   document.querySelector('#tabs [data-panel="tomorrow"]').addEventListener('click', load);
   document.addEventListener('visibilitychange', () => { if (!document.hidden && isOpen()) load(); });
-  // a notification of the briefing leads here
-  const fromLink = () => { if (location.hash === '#tomorrow') { BR.openPanel('tomorrow'); load(); } };
-  addEventListener('hashchange', fromLink);
-  fromLink();
+  // a notification of the briefing leads here, by the address #tomorrow (state.js opens the panel an address names)
 })();

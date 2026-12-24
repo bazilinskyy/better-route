@@ -368,6 +368,7 @@ data, tracks, saved routes and caches. The repository holds no personal data: it
 - The weather is a forecast and says nothing about the road itself.
 - Suggestions use Overpass, and BRouter's public server unless you run a BRouter of your own, and take up to a minute or two. They can be slow or fail when those servers are busy.
 - Without a BRouter of your own, a route can take 5 to 20 seconds or more, and longer with every point you add.
+- Added to a phone's Home Screen the page runs as an app, without a browser's buttons: each tab opened is a step back for the phone's back gesture (swipe from the left edge on an iPhone), links to other sites open beside it, and Saved has "Reload the page".
 - Notifications need the page on the phone's Home Screen (iPhone and iPad). They stop when the device's login runs out: open the page at least once a month.
 - A run in steep country may first be drawn with the trail profile, which takes harder paths; the page says so, and Retry gives the running route once it is worked out.
 - Closed roads and places also use Overpass. When it does not answer, the page says closed roads are not known, and the places list can be incomplete.

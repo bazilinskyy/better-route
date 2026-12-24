@@ -184,13 +184,36 @@ const BR = (() => {
     return e;
   };
 
-  // open a panel of the sheet: 'profile', 'saved', 'suggestions', 'pace', 'week' or 'tomorrow'
+  // open a panel of the sheet: 'profile', 'saved', 'suggestions', 'pace', 'week' or 'tomorrow'.
+  // Each panel opened is a step in the browser's history, named in the address (#week): on a phone, where the page
+  // runs as an app without a browser's buttons, the back gesture leads to the panel before, and a link can name one.
+  let shown = null, stepping = false;  // stepping: going where the history says, which is no new step
   BR.openPanel = name => {
     document.querySelectorAll('.panel').forEach(p => p.classList.toggle('open', p.id === `panel-${name}`));
     document.querySelectorAll('#tabs button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.panel === name)));
     document.getElementById('sheet-body').scrollTop = 0;
     BR.fold(false);
+    if (shown && shown !== name && !stepping) try { history.pushState({ panel: name }, '', `#${name}`); } catch (_) { /* a page that may not */ }
+    shown = name;
   };
+  // the panel the address names (the first one when it names none), opened as a tap on its tab, so that it loads
+  function step() {
+    const named = location.hash.slice(1);
+    const tab = [...document.querySelectorAll('#tabs button')].find(b => b.dataset.panel === named) || document.querySelector('#tabs button');
+    if (tab.dataset.panel === shown) return;
+    stepping = true;
+    try { tab.click(); } finally { stepping = false; }
+  }
+  addEventListener('popstate', step);
+  addEventListener('DOMContentLoaded', step);  // once every panel's script listens to its tab
+
+  // A link to another site opens beside this page, never in its place: as an app on a phone there is no way back
+  document.addEventListener('click', e => {
+    const a = e.target.closest && e.target.closest('a[href]');
+    if (a && a.origin !== location.origin && !a.target) Object.assign(a, { target: '_blank', rel: 'noopener noreferrer' });
+  }, true);
+  // iOS can leave the page pushed up after the keyboard closes, with the map and the tabs out of reach
+  addEventListener('focusout', () => setTimeout(() => { if (!/^(INPUT|SELECT|TEXTAREA)$/.test((document.activeElement || {}).tagName || '')) scrollTo(0, 0); }, 100));
   BR.fold = folded => {
     document.getElementById('sheet').classList.toggle('folded', folded);
     document.getElementById('summary').setAttribute('aria-expanded', String(!folded));
