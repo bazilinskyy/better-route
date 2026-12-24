@@ -16,10 +16,12 @@
 // Closed roads (closed.js): a climb whose road is closed on all the days asked for is not even routed, and a route with
 // a closed stretch on all of them is not a result; both are told apart, in view().left, with the reason. When it is
 // closed on some of the days, only the others are looked at. When the closures or the snow cannot be known, a route
-// high up in the cold months gets a warning and is worth SNOWED.
+// high up in the cold months gets a warning and is worth SNOWED. A search waits CLOSED_MS in all for the closures
+// of its area; what comes later is kept by closed.js for the next search.
 //
 // It takes a minute or two with BRouter's public server (asked every PAUSE_MS at most) and seconds with a BRouter on
-// this computer, so it is a job: start() answers at once with its id, job() tells the progress and the results so
+// this computer, which routes a few candidates at once (route.atOnce; one not routed within PATIENCE_MS is given up),
+// so it is a job: start() answers at once with its id, job() tells the progress and the results so
 // far, stop() ends it with what it has. One job runs at a time: a new one stops the one before; busy() says whether one is running (brief.js waits for that).
 
 const crypto = require('crypto');
@@ -42,6 +44,10 @@ const ENOUGH = 10;              // routes
 const KEEP = 6;                 // of them are told
 const PAUSE_MS = 3000;          // cairn gives brouter.de the same
 const AREA_MS = 8000;           // the signed routes of the area are waited for this long at most
+const CLOSED_MS = 25000;        // all the waiting of one search for the closed roads of its area: Overpass can take a minute when it is busy
+// a candidate the BRouter here has not routed by then is given up: a corner it cannot reach takes it minutes, where a
+// way on foot that exists is found in a second or two and a long ride in the mountains in twenty
+const PATIENCE_MS = { ride: 30000, run: 12000, trail: 8000 };
 const CACHED_MS = 60;           // an answer this quick came from the cache: no pause after it (when route.js cannot say who was asked)
 const JOBS_KEPT = 5;
 
@@ -159,7 +165,7 @@ function weatherWhy(wx, best, offset) {
   return out.slice(0, 4);
 }
 
-function create({ route, style, wx, fresh, cairn, popular = null, closed = null, pause = PAUSE_MS, now = () => Date.now(), log = console.log }) {
+function create({ route, style, wx, fresh, cairn, popular = null, closed = null, pause = PAUSE_MS, patience = null, closedMs = CLOSED_MS, now = () => Date.now(), log = console.log }) {
   const jobs = new Map(), when = starts.create({ wx, style, now });
 
   // --- what is asked ---
@@ -358,6 +364,7 @@ function create({ route, style, wx, fresh, cairn, popular = null, closed = null,
     if (stopped()) return;
 
     let factor = DETOUR[q.sport], lastAsk = 0, seq = 0;
+    const learnt = f => Math.max(1.05, Math.min(3, f));  // road over straight line, as far as it is believed
     const seen = [], failures = [];
 
     // what is left out for a closed road, once for each reason; its climbs are not tried again
@@ -368,27 +375,72 @@ function create({ route, style, wx, fresh, cairn, popular = null, closed = null,
       const why = reasons.filter((t, i) => reasons.findIndex(o => key(o) === key(t)) === i && !job.left.some(l => l.why.some(o => key(o) === key(t))));
       if (why.length) job.left.push({ name, why });
     }
-    const closures = async (f, what) => { try { return closed && await f(); } catch (e) { log(`[suggest] ${what}: ${e.message}`); return null; } };
+    // what is known within the time this search has left for it (closed.js fetches on, for the next search)
+    let forClosed = closedMs;
+    const closures = async (f, what) => {
+      if (!closed) return null;
+      const began = Date.now();
+      try { return await f({ within: Math.max(1, forClosed) }); } catch (e) { log(`[suggest] ${what}: ${e.message}`); return null; } finally { forClosed -= Date.now() - began; }
+    };
+
+    // Several candidates are routed at once when the BRouter on this computer answers (route.atOnce); what follows a
+    // route (is it new, closed roads, weather, the score) is done for one at a time, as it asks public services and
+    // learns from each answer. Once the public server had to be asked, its requests go one at a time too, `pause` apart.
+    const lanes = Math.max(1, Math.min(MAX_REQUESTS, (route.atOnce && route.atOnce([q.start, end], q.sport)) || 1));
+    const askedBefore = route.asked ? route.asked() : null;
+    const inTurn = () => { let last = Promise.resolve(); return f => { const p = last.then(f, f); last = p.catch(() => {}); return p; }; };
+    const asking = inTurn(), after = inTurn(), picking = inTurn();
+    const going = new Set();  // the names of the candidates being routed
+    let weighing = false;     // one is being looked at: its step is told, not the routing of the others
+    const free = new Set();   // the requests going that wait for no other
 
     async function attempt(c, alternative = 0) {
       if (stopped() || job.requests >= MAX_REQUESTS) return null;
-      const wait = lastAsk + pause - now();
-      if (wait > 0) await new Promise(done => { job.wake = done; setTimeout(done, wait); });
-      if (stopped()) return null;
-      tell(`Routing: ${c.name}`);
-      let waypoints = [q.start, ...c.via, end];
-      // the pause is for the public server: not after an answer from the cache or from a BRouter on this computer
-      const began = Date.now(), before = route.asked ? route.asked() : null;
-      const waited = () => (before === null ? Date.now() - began > CACHED_MS : route.asked() > before);
-      let r;
       job.requests++;
-      try { r = await route.plan(waypoints, q.sport, { alternative }); } catch (e) {
-        if (before === null || waited()) lastAsk = now();
-        failures.push(e.message);
-        log(`[suggest] ${c.kind}: ${e.message}`);
-        return null;
+      going.add(c.name);
+      const routing = () => { if (!weighing && going.size) tell(`Routing: ${[...going].join(', ')}`); };
+      const waypoints = [q.start, ...c.via, end];
+      async function ask(hurried) {
+        const wait = lastAsk + pause - now();
+        if (wait > 0) await new Promise(done => { job.wake = done; setTimeout(done, wait); });
+        if (stopped()) return null;
+        routing();
+        // the pause is for the public server: not after an answer from the cache or from a BRouter on this computer
+        const began = Date.now(), before = route.asked ? route.asked() : null;
+        const waited = () => (before === null ? Date.now() - began > CACHED_MS : route.asked() > before);
+        let timer;
+        try {
+          const plan = route.plan(waypoints, q.sport, { alternative });
+          // with several at once, one that takes very long is left behind (route.js keeps its answer if one comes)
+          const r = !hurried ? await plan : await Promise.race([plan, new Promise((_, late) => { timer = setTimeout(late, patience ?? PATIENCE_MS[q.sport], new Error('it takes too long to route')); })]);
+          if (waited()) lastAsk = now();
+          return r;
+        } catch (e) {
+          if (before === null || waited()) lastAsk = now();
+          failures.push(e.message);
+          log(`[suggest] ${c.kind}: ${e.message}`);
+          return null;
+        } finally { clearTimeout(timer); }
       }
-      if (waited()) lastAsk = now();
+      const alone = lanes === 1 || (askedBefore !== null && route.asked() > askedBefore);
+      let r;
+      try {
+        if (alone) r = await asking(async () => { await Promise.all(free); return ask(false); });  // after those still going
+        else {
+          const mine = ask(true).catch(() => null);
+          free.add(mine);
+          r = await mine;
+          free.delete(mine);
+        }
+      } finally { going.delete(c.name); }
+      if (!r || stopped()) return null;
+      return after(async () => {
+        weighing = true;
+        try { return await weigh(c, alternative, r, waypoints); } finally { weighing = false; routing(); }
+      });
+    }
+
+    async function weigh(c, alternative, r, waypoints) {
       if (stopped()) return null;
       if (c.kind === 'direction') {
         const cut = cutSpurs(r, c.via);
@@ -396,13 +448,13 @@ function create({ route, style, wx, fresh, cairn, popular = null, closed = null,
         waypoints = [q.start, ...cut.via, end];
       }
       const length = r.km[r.km.length - 1];
-      if (c.line > 0) factor = Math.max(1.05, Math.min(3, (factor + length / c.line) / 2));
+      if (c.line > 0) factor = learnt((factor + length / c.line) / 2);
       if (asked === null) asked = size = length * 1.15;  // to a destination, no size asked: about the direct way's
       const cells = cellsOf(r);
       if (seen.some(s => overlap(s, cells) > SAME)) return { r, length };
       seen.push(cells);
       if (closed) tell(`Closed roads: ${c.name}`);
-      const shutOn = await closures(() => closed.along(r), 'closed roads'), byDay = q.days.map(day => ({ day, shut: shutOn && shutOn(day) }));
+      const shutOn = await closures(o => closed.along(r, o), 'closed roads'), byDay = q.days.map(day => ({ day, shut: shutOn && shutOn(day) }));
       if (stopped()) return null;
       const open = byDay.filter(d => !d.shut || !d.shut.stretches.some(s => s.level === 'closed'));
       if (!open.length) {
@@ -437,7 +489,7 @@ function create({ route, style, wx, fresh, cairn, popular = null, closed = null,
           if (stopped()) return null;
           checked.add(climb.id);
           tell(`Closed roads: ${climb.name}`);
-          const at = await closures(() => closed.at([climb.lat, climb.lon], q.sport), 'closed roads'), why = at ? q.days.map(at) : [null];
+          const at = await closures(o => closed.at([climb.lat, climb.lon], q.sport, undefined, o), 'closed roads'), why = at ? q.days.map(at) : [null];
           if (why.every(Boolean)) leave(climb.name, [`${climb.name}, ${why[0]}`], [climb.id]);
         }
         if (!c.climbs.some(id => barred.has(id))) return c;
@@ -456,31 +508,39 @@ function create({ route, style, wx, fresh, cairn, popular = null, closed = null,
       return best.c;
     };
     const ways = q.to ? [{ alternative: 1 }, { side: 1 }, { side: -1 }, { alternative: 2 }] : directions(q, size, net).map(k => ({ k }));
-    async function nextWay() {
-      const w = ways.shift();
-      if (!w) return false;
-      if (w.alternative) return attempt({ kind: 'direct', name: `Alternative ${w.alternative}`, via: [], line: 0 }, w.alternative);
-      const make = f => (q.to ? detour(q, w.side, size, f, net) : triangle(q, w.k, size, f, net));
-      const c = make(factor);
-      if (!c) return nextWay();
+    // the next of the other ways, its routing begun: -> a promise of its end, or false when there are no more
+    function nextWay() {
+      for (let w; (w = ways.shift());) {
+        if (w.alternative) return attempt({ kind: 'direct', name: `Alternative ${w.alternative}`, via: [], line: 0 }, w.alternative);
+        const make = f => (q.to ? detour(q, w.side, size, f, net) : triangle(q, w.k, size, f, net));
+        const c = make(factor);
+        if (c) return tryWay(c, make);
+      }
+      return false;
+    }
+    async function tryWay(c, make) {
       const got = await attempt(c);
       if (got && got.found && fits(got.ratio) < 0.3) {  // much too long or short: once more, with what is known now
-        const again = make(got.length / c.line), better = again && await attempt(again);
+        // (within what `factor` may be: a stub of a route would send the corners hundreds of km out)
+        const again = make(learnt(got.length / c.line)), better = again && await attempt(again);
         if (better && better.found && fits(better.ratio) > fits(got.ratio)) job.found = job.found.filter(f => f !== got.found);
       }
-      return true;
     }
 
-    // three climbs, then two other ways, and so on; the last request is for an alternative of the best loop
-    for (let turn = 0; !stopped() && job.requests < MAX_REQUESTS - 1 && job.found.length < ENOUGH; turn++) {
-      const climb = turn % 5 < 3 ? await nextClimb() : null;
-      if (climb) await attempt(climb);
-      else if (await nextWay() === false) {
-        const c = await nextClimb();
-        if (!c) break;
-        await attempt(c);
-      }
+    // three climbs, then two other ways, and so on; the last request is for an alternative of the best loop.
+    // A lane picks its next candidate when no other lane is picking, and has counted its request before the next looks
+    let turn = 0;
+    async function pick() {  // -> { end: the promise of the attempt begun }, or null when there is nothing more to try
+      if (stopped() || job.requests >= MAX_REQUESTS - 1 || job.found.length >= ENOUGH) return null;
+      const climb = turn++ % 5 < 3 ? await nextClimb() : null;
+      if (climb) return { end: attempt(climb) };
+      const way = stopped() ? false : nextWay();
+      if (way) return { end: way };
+      const c = await nextClimb();
+      return c ? { end: attempt(c) } : null;
     }
+    const lane = async () => { for (let next; (next = await picking(pick));) await next.end; };
+    await Promise.all(Array.from({ length: lanes }, lane));
     const top = job.found[0];
     if (!stopped() && top && !q.to) await attempt({ kind: 'climb', name: `${top.name}, another way`, via: top.waypoints.slice(1, -1), line: 0 }, 1);
     if (!job.found.length && !stopped() && !job.left.length) throw fail(502, failures.length ? `no route found (${failures[failures.length - 1]})` : 'no route found from there');

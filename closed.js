@@ -363,9 +363,10 @@ function create({ getJSON, dataDir, userAgent, log = console.log, now = () => Da
     };
   }
 
-  // is the road at a point (a pass) closed? -> a function of the day: the verdict's words, or null
-  async function at(point, sport, reach = 60) {
-    const index = (await tiles([point])).of(point), near = new Set();
+  // is the road at a point (a pass) closed? -> a function of the day: the verdict's words, or null (also when it
+  // is not known, or not within `within` ms)
+  async function at(point, sport, reach = 60, { within } = {}) {
+    const index = (await tiles([point], within)).of(point), near = new Set();
     if (index) for (const { a, b, w } of around(index, point)) if (toSegment(point, a, b).d <= reach) near.add(w);
     return day => {
       for (const w of near) {

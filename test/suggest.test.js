@@ -126,6 +126,16 @@ test('a closed road: its routes are left out and told apart, or go on a day it i
   assert.ok(!none.results.length && none.left.length);
 });
 
+test('closed roads are waited for only so long in one search', async () => {
+  const withins = [];
+  const slow = async (o = {}) => { withins.push(o.within); await new Promise(done => setTimeout(done, Math.min(o.within, 30))); };
+  const closed = { at: async (_p, _s, _r, o) => { await slow(o); return () => null; }, along: async (_r, o) => { await slow(o); return () => ({ known: false, stretches: [] }); } };
+  const job = await finished(setup({ deps: { closed, closedMs: 40 } }).suggest, ASK);
+  assert.ok(job.results.length >= 3);
+  assert.strictEqual(withins[0], 40);
+  assert.ok(withins.length > 4 && withins.slice(3).every(w => w === 1), `${withins}`);  // used up: what is known at once
+});
+
 test('snow known from the forecast replaces the winter guess, a failing closed.js brings it back', async () => {
   const plan = (w, sport) => { const r = straight(w, sport); r.pts.forEach(p => { p[2] += 1800; }); return r; }, winter = { ...ASK, from: '2026-12-24', until: '2026-12-24' };
   const wx = snow => ({ ...setupWx(), hazards: async () => ({ snow, storms: null, warnings: [] }) });
@@ -190,6 +200,79 @@ test('progress is told and a job can be stopped, by hand or by the next one', as
   suggest.stop(b.id);
   assert.strictEqual(suggest.stop('none'), false);
   assert.strictEqual(suggest.view('none'), null);
+});
+
+test('with a BRouter here several candidates are routed at once, and no more than it takes', async () => {
+  let flying = 0, most = 0, total = 0;
+  const held = [];
+  const route = {
+    atOnce: (points, sport) => { assert.deepStrictEqual(points, [START, START]); assert.strictEqual(sport, 'ride'); return 3; },
+    plan: (w, sport) => { total++; most = Math.max(most, ++flying); return new Promise(done => held.push(() => { flying--; done(straight(w, sport)); })); }
+  };
+  const { suggest } = setup({ deps: { route } });
+  const { id } = suggest.start(ASK);
+  for (let i = 0; i < 50; i++) await new Promise(setImmediate);
+  assert.strictEqual(flying, 3);  // three asked for, the fourth waits for one of them
+  const during = suggest.view(id);
+  assert.strictEqual(during.requests, 3);
+  assert.match(during.step, /^Routing: .+, .+, .+/);  // all three are named
+  const pump = setInterval(() => { if (held.length) held.shift()(); }, 1);
+  await suggest.wait(id);
+  clearInterval(pump);
+  const done = suggest.view(id);
+  assert.strictEqual(done.state, 'done');
+  assert.strictEqual(most, 3);
+  assert.strictEqual(done.requests, total);
+  assert.ok(total <= suggests.MAX_REQUESTS, `${total}`);
+  assert.ok(done.results.length >= 3, `${done.results.length}`);
+  assert.strictEqual(new Set(done.results.map(r => r.name)).size, done.results.length);  // none twice
+
+  // a router that takes one at a time, or does not say: as before, one after another
+  for (const atOnce of [() => 1, undefined]) {
+    let now = 0, top = 0;
+    const one = { atOnce, plan: async (w, sport) => { top = Math.max(top, ++now); await new Promise(setImmediate); now--; return straight(w, sport); } };
+    assert.ok((await finished(setup({ deps: { route: one } }).suggest, ASK)).results.length >= 3);
+    assert.strictEqual(top, 1);
+  }
+});
+
+test('a candidate the BRouter here does not route in time is left behind, the others are found', async () => {
+  const logs = [];
+  let n = 0;
+  const route = { atOnce: () => 3, plan: (w, sport) => (++n === 2 ? new Promise(() => {}) : Promise.resolve(straight(w, sport))) };
+  const { suggest } = setup({ deps: { route, patience: 20, log: m => logs.push(m) } });
+  const done = await finished(suggest, ASK);
+  assert.strictEqual(done.state, 'done');
+  assert.ok(done.results.length >= 3, `${done.results.length}`);
+  assert.deepStrictEqual(logs.filter(m => /too long/.test(m)).length, 1);
+});
+
+test('once the public server had to be asked, its requests go one at a time again', async () => {
+  let flying = 0, asked = 0;
+  const starts = [];  // how many were going when each began
+  const route = {
+    atOnce: () => 3, asked: () => asked,
+    plan: async (w, sport) => { starts.push(flying++); for (let i = 0; i < 5; i++) await new Promise(setImmediate); asked++; flying--; return straight(w, sport); }
+  };
+  const done = await finished(setup({ deps: { route } }).suggest, ASK);
+  assert.ok(done.results.length >= 3);
+  assert.deepStrictEqual(starts.slice(0, 3), [0, 1, 2]);  // not known yet: route.js spaces these itself
+  assert.ok(starts.length > 4 && starts.slice(3).every(n => n === 0), `${starts}`);
+});
+
+test('a loop that came back much too short is tried again no further out than what was asked', async () => {
+  // every loop with two corners is answered with a stub of 2 km towards the first: the second try of a triangle must
+  // not reach for the horizon
+  const stub = (w, sport) => {
+    if (w.length !== 4) return straight(w, sport);
+    const d = Math.hypot((w[1][0] - w[0][0]) * 111.2, (w[1][1] - w[0][1]) * 78.6), f = 2 / d;
+    return straight([w[0], [w[0][0] + (w[1][0] - w[0][0]) * f, w[0][1] + (w[1][1] - w[0][1]) * f]], sport);
+  };
+  const { suggest, calls } = setup({ plan: stub });
+  await finished(suggest, ASK);
+  const far = Math.max(...calls.flatMap(c => c.waypoints.map(p => Math.hypot((p[0] - START[0]) * 111.2, (p[1] - START[1]) * 78.6))));
+  assert.ok(calls.some(c => c.waypoints.length === 4));
+  assert.ok(far < ASK.km / 2, `${far.toFixed(0)} km from the start`);
 });
 
 test('a spur to a corner of a loop is cut off, a loop without one stays as it is', () => {

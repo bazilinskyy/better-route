@@ -156,6 +156,14 @@ test('the BRouter on this computer is asked first, and the public one when it ca
     return GEOJSON;
   }, { local: HERE, segments, log: m => logs.push(m) });
 
+  // several routes at once only here, with the map files; a run fewer, as it may ask twice
+  assert.deepStrictEqual(['ride', 'run', 'trail', 'swim'].map(sport => route.atOnce(WAYPOINTS, sport)), [3, 2, 3, 1]);
+  have = false;
+  assert.strictEqual(route.atOnce(WAYPOINTS, 'ride'), 1);
+  have = true;
+  assert.strictEqual(setup(t, async () => GEOJSON).route.atOnce(WAYPOINTS, 'ride'), 1);  // no BRouter here
+  assert.strictEqual(setup(t, async () => GEOJSON, { local: HERE }).route.atOnce(WAYPOINTS, 'ride'), 3);  // taken to have all files
+
   await route.plan(WAYPOINTS, 'ride');
   assert.strictEqual(calls.length, 1);
   assert.match(calls[0].url, /^http:\/\/127\.0\.0\.1:17777\/brouter\?lonlats=.*&profile=fastbike&alternativeidx=0&format=geojson$/);
@@ -178,6 +186,16 @@ test('the BRouter on this computer is asked first, and the public one when it ca
   assert.strictEqual(calls.length, 4);
   assert.strictEqual(route.asked(), 2);
   assert.deepStrictEqual(logs, []);
+});
+
+test('a BRouter here that has the map and finds no way in time: the public server is not asked for it', async t => {
+  const HERE = 'http://127.0.0.1:17777/brouter', logs = [];
+  const { route, calls } = setup(t, async () => { throw new Error('no answer in time'); }, { local: HERE, log: m => logs.push(m) });
+  await assert.rejects(route.plan(WAYPOINTS, 'ride'), e => e.status === 502 && /no route found in time/.test(e.message));
+  await assert.rejects(route.plan(WAYPOINTS, 'run'), e => e.status === 502);
+  assert.ok(calls.length >= 2 && calls.every(c => c.url.startsWith(HERE)));
+  assert.strictEqual(route.asked(), 0);
+  assert.ok(logs.every(m => /no answer in time/.test(m)) && logs.length === calls.length);
 });
 
 test('a run that takes long here is drawn with the trail profile meanwhile, and is the running one once that has come', async t => {
@@ -218,19 +236,30 @@ test('a run that takes long here is drawn with the trail profile meanwhile, and 
   assert.strictEqual(route.asked(), 0);
 });
 
-test('a slow run whose stand-in fails too goes to the public server', async t => {
+test('a slow run whose stand-in finds no way is waited for itself; a BRouter here that is down sends it to the public server', async t => {
   const HERE = 'http://127.0.0.1:17777/brouter';
   const logs = [];
+  let down = false;
   const { route, calls } = setup(t, async (_n, url) => {
     if (!url.startsWith(HERE)) return GEOJSON;
-    if (/profile=hiking-beta/.test(url)) return new Promise(() => {});
+    if (down) throw new Error('connect ECONNREFUSED 127.0.0.1:17777');
+    if (/profile=hiking-beta/.test(url)) return new Promise(done => setTimeout(done, 60, GEOJSON));
     throw new Error('BRouter: no track found');
   }, { local: HERE, slow: 10, log: m => logs.push(m) });
   const r = await route.plan(WAYPOINTS, 'run');
   assert.strictEqual(r.stand_in, undefined);
-  assert.match(calls[2].url, /^https:\/\/brouter\.de\/brouter\?.*profile=hiking-beta/);
-  assert.strictEqual(route.asked(), 1);
+  assert.ok(calls.length === 2 && calls.every(c => c.url.startsWith(HERE)));
+  assert.strictEqual(route.asked(), 0);
   assert.strictEqual(logs.length, 1);
+
+  // what it says with the map at hand stands, for any sport
+  await assert.rejects(route.plan(WAYPOINTS, 'trail'), e => e.status === 502 && /no track found/.test(e.message));
+  assert.strictEqual(route.asked(), 0);
+
+  down = true;
+  assert.ok((await route.plan(WAYPOINTS, 'ride')).pts.length);
+  assert.match(calls[calls.length - 1].url, /^https:\/\/brouter\.de\/brouter\?.*profile=fastbike/);
+  assert.strictEqual(route.asked(), 1);
 });
 
 test('an answer that ends by closing the connection, as a BRouter of your own gives it, is read whole', async t => {

@@ -45,8 +45,10 @@ The page has six tabs: Profile, Saved, Suggest, Pace, Week and Tomorrow.
   It never writes into Cairn's folder. Files are read again only when their time or size changes.
 - `route.js`: routing with BRouter. Ride uses the `fastbike` profile, Run `hiking-beta` and Trail
   `hiking-mountain`. A BRouter on this computer is asked first when there is one (see "A BRouter of your own"): it
-  answers in a fraction of a second. Otherwise the public server at `brouter.de` is asked, which can take many
-  seconds: requests to it are spaced by 1.1 seconds and sent with an identifying User-Agent. A route that takes
+  answers in a fraction of a second. Without one, or when it lacks the map file of the region or cannot be reached,
+  the public server at `brouter.de` is asked, which can take many seconds: requests to it are spaced by 1.1 seconds
+  and sent with an identifying User-Agent. When the one here has the map and says there is no way (or finds none in
+  90 seconds), that stands: the public server has the same map. A route that takes
   longer than 50 seconds is answered with "took too long"; it is kept when it comes, so asking again is answered at
   once. The running profile can take a quarter of a minute in steep country: when the BRouter here has not answered
   a run within 4 seconds, the route is drawn with the trail profile instead and the page says so; the running one is
@@ -95,7 +97,9 @@ The page has six tabs: Profile, Saved, Suggest, Pace, Week and Tomorrow.
 - `suggest.js`: suggestions. It makes candidate loops and routes through famous climbs (from Cairn), through
   triangles towards the compass points, and through BRouter's alternatives, routes each with BRouter, and scores
   them. It takes a minute or two with BRouter's public server, which is asked at most every 3 seconds, and well
-  under a minute with a BRouter on this computer. A search runs
+  under a minute with a BRouter on this computer, which routes three candidates at once (two for a run) and gives up
+  one that takes over 30 seconds, or about 10 on foot (a corner BRouter cannot reach keeps it searching for minutes). It waits 25 seconds
+  in all for the closed roads of a new area; after that they count as not known, and are there for the next search. A search runs
   as a job: the start call answers at once with an id, and the page polls for progress. One job runs at a time.
   Routes over closed roads are left out and listed with the reason.
 - `popular.js`: signed routes. It asks the public Overpass servers (`overpass-api.de` and a second mirror) for the
@@ -191,7 +195,8 @@ and the log. Delete those by hand if you no longer want them.
 
 The public BRouter server is shared and can take 5 to 20 seconds for a route, sometimes more. BRouter on the same
 computer answers the same routes in a fraction of a second, and suggestions and the briefing no longer pause between
-requests. It needs Java and, per region, a map file of 20 to 250 MB.
+requests and route three candidates at once (start BRouter with four threads, as below, so that one is left for the
+page). It needs Java and, per region, a map file of 20 to 250 MB.
 
 1. Install Java 11 or newer. With micromamba: `micromamba create -n brouter -c conda-forge openjdk=21`.
 2. Download the latest `brouter-<version>.zip` from https://github.com/abrensch/brouter/releases and unpack it,
