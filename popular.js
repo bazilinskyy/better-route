@@ -7,6 +7,8 @@
 // An area is fetched once however many ask for it at the same time. A caller can say how long it will wait (within):
 // the fetch then goes on by itself and writes the file for the next one. After a failure the area is not asked for
 // again for a while, and an old copy, when there is one, is given instead.
+// ahead() fetches the widest area around the places you will be at soon, for cycling and on foot, before a search
+// there asks for it; a search anywhere inside such an area is answered from its file.
 
 const fs = require('fs');
 const path = require('path');
@@ -21,6 +23,8 @@ const BOX = 0.1;            // the area is rounded outwards to this
 const MAX_HALF_KM = 28;     // the area reaches at most this far from the middle
 const STEP_KM = 0.04;
 const COVERED = 0.6;        // a share is told when at least this much of the route is inside the area
+const AHEAD_MS = 5000;      // between the areas fetched ahead: nobody waits for them
+const NAME = /^(ride|foot)_(-?[\d.]+)_(-?[\d.]+)_(-?[\d.]+)_(-?[\d.]+)\.json$/;
 
 const cellOf = (lat, lon) => Math.round((lat + 90) / CELL) * 1e6 + Math.round((lon + 180) / CELL);
 const kmBetween = (a, b) => Math.hypot((b[0] - a[0]) * 111.2, (b[1] - a[1]) * 111.2 * Math.cos(a[0] * Math.PI / 180));
@@ -46,17 +50,31 @@ function walk(line, f) {
   }
 }
 
-function create({ getJSON, dataDir, userAgent, log = console.log, now = () => Date.now() }) {
+function create({ getJSON, dataDir, userAgent, log = console.log, now = () => Date.now(), sleep = ms => new Promise(done => setTimeout(done, ms)) }) {
   const dir = path.join(dataDir, 'cache', 'popular');
+  const fileOf = (kind, area) => path.join(dir, `${kind}_${area.join('_')}.json`);
+  const read = file => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (_) { return null; } };
+  const fresh = kept => Boolean(kept) && now() - kept.at <= KEEP_MS;
+
+  // a fresh kept area that holds this one whole, the smallest there is; null when there is none
+  function wider(kind, [s, w, n, e]) {
+    let names = [];
+    try { names = fs.readdirSync(dir); } catch (_) { /* nothing kept yet */ }
+    const holds = names.map(f => NAME.exec(f)).filter(m => m && m[1] === kind).map(m => ({ file: m[0], box: m.slice(2).map(Number) }))
+      .filter(({ box }) => box[0] <= s && box[1] <= w && box[2] >= n && box[3] >= e && (box[0] < s || box[1] < w || box[2] > n || box[3] > e))
+      .sort((a, b) => (a.box[2] - a.box[0]) * (a.box[3] - a.box[1]) - (b.box[2] - b.box[0]) * (b.box[3] - b.box[1]));
+    for (const { file } of holds) { const kept = read(path.join(dir, file)); if (fresh(kept)) return kept; }
+    return null;
+  }
 
   const going = new Map(), failed = new Map();  // by file: the fetch under way, and when the last one failed
 
-  async function ask(query) {
+  async function ask(query, seconds) {
     const wrong = [];  // what each server did
     for (const url of OVERPASS) {
       try {
         if (getJSON) return await getJSON(url, query);
-        const res = await fetch(url, { method: 'POST', headers: { 'User-Agent': userAgent }, body: new URLSearchParams({ data: query }), signal: AbortSignal.timeout(45000) });
+        const res = await fetch(url, { method: 'POST', headers: { 'User-Agent': userAgent }, body: new URLSearchParams({ data: query }), signal: AbortSignal.timeout((seconds + 15) * 1000) });
         const body = await res.text();
         let d = null;
         if (res.ok) try { d = JSON.parse(body); } catch (_) { /* told below */ }
@@ -68,11 +86,11 @@ function create({ getJSON, dataDir, userAgent, log = console.log, now = () => Da
     throw new Error(wrong.join('; '));
   }
 
-  // the area from the server, written to its file; null when that failed
-  async function refresh(file, area, sport) {
+  // the area from the server, written to its file; null when that failed. seconds: how long the server may work on it
+  async function refresh(file, area, sport, seconds = 30) {
     let got = null;
     try {
-      const d = await ask(`[out:json][timeout:30][maxsize:134217728];relation["type"="route"]["route"~"^(${KINDS[sport]})$"](${area.join(',')});way(r)(${area.join(',')});out ids geom qt;`);
+      const d = await ask(`[out:json][timeout:${seconds}][maxsize:134217728];relation["type"="route"]["route"~"^(${KINDS[sport]})$"](${area.join(',')});way(r)(${area.join(',')});out ids geom qt;`, seconds);
       if (!Array.isArray(d.elements) || (d.remark && !d.elements.length)) throw new Error(d.remark || 'no answer');
       const cells = new Set(), spots = new Map();
       for (const w of d.elements) {
@@ -95,12 +113,12 @@ function create({ getJSON, dataDir, userAgent, log = console.log, now = () => Da
 
   // { area, cells: Set, spots: [[lat, lon]] } around a point, or null. within: wait this many ms at most
   async function network(center, halfKm, sport, { within } = {}) {
-    const area = areaAround(center, halfKm), foot = sport !== 'ride';
-    const file = path.join(dir, `${foot ? 'foot' : 'ride'}_${area.join('_')}.json`);
+    const area = areaAround(center, halfKm), kind = sport === 'ride' ? 'ride' : 'foot', file = fileOf(kind, area);
     const give = k => (k ? { area: k.area, cells: new Set(k.cells), spots: k.spots } : null);
-    let kept = null;
-    try { kept = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (_) { /* none yet */ }
-    if (kept && now() - kept.at <= KEEP_MS) return give(kept);
+    const kept = read(file);
+    if (fresh(kept)) return give(kept);
+    const around = wider(kind, area);
+    if (around) return give(around);
     if (now() - (failed.get(file) ?? -Infinity) < RETRY_MS) return give(kept);  // an old copy is better than none
     let fetching = going.get(file);
     if (!fetching) {
@@ -130,7 +148,31 @@ function create({ getJSON, dataDir, userAgent, log = console.log, now = () => Da
     return all && inside / all >= COVERED ? on / inside : null;
   }
 
-  return { network, share };
+  // The widest area around each of some places ([lat, lon]: where you will be soon), for cycling and on foot, fetched
+  // unless a fresh copy is here: one request after another, AHEAD_MS apart, the server given more time than a search
+  // has. It stops at the first that fails (Overpass is busy; the next call goes on from there).
+  // -> { had, fetched, failed }: how many areas were here already, were fetched now, and whether one failed (0 or 1)
+  async function ahead(points) {
+    const out = { had: 0, fetched: 0, failed: 0 }, done = new Set();
+    for (const p of points) for (const [kind, sport] of [['ride', 'ride'], ['foot', 'trail']]) {
+      const area = areaAround(p, MAX_HALF_KM), file = fileOf(kind, area);
+      if (done.has(file)) continue;
+      done.add(file);
+      if (fresh(read(file)) || wider(kind, area)) { out.had++; continue; }
+      if (now() - (failed.get(file) ?? -Infinity) < RETRY_MS) { out.failed = 1; return out; }
+      if (out.fetched) await sleep(AHEAD_MS);
+      let fetching = going.get(file);
+      if (!fetching) {
+        fetching = refresh(file, area, sport, 90).finally(() => going.delete(file));
+        going.set(file, fetching);
+      }
+      if (!await fetching) { out.failed = 1; return out; }
+      out.fetched++;
+    }
+    return out;
+  }
+
+  return { network, share, ahead };
 }
 
 module.exports = { create, areaAround };

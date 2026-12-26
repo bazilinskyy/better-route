@@ -69,7 +69,7 @@ const ANSWER = { elements: [
 function setup(t, getJSON, now) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'br-closed-'));
   t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
-  return () => create({ getJSON, dataDir, log: () => {}, spacing: 0, again: 0, now });
+  return () => create({ getJSON, dataDir, log: () => {}, spacing: 0, again: 0, now, sleep: async () => {} });
 }
 
 test('the closed stretch of a route, with the name of its pass, asked for once', async t => {
@@ -112,4 +112,41 @@ test('no answer is not "open", and Overpass is then left alone for a while', asy
   assert.strictEqual(asked, 6);
   clock += 6 * 60e3;
   assert.strictEqual((await c.along(ROUTE))(XMAS).known, true);
+});
+
+test('ahead: the tiles around a place, the nearest first, each once; a tile that is here does not wait for a fetch', async t => {
+  const boxes = [], pauses = [];
+  let hold = null;
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'br-closed-'));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const getJSON = async (_url, query) => { boxes.push(/bbox:([^\]]+)/.exec(query)[1]); if (hold) await hold; return ANSWER; };
+  const make = () => create({ getJSON, dataDir, log: () => {}, spacing: 0, again: 0, sleep: async ms => { pauses.push(ms); } });
+  const c = make(), got = await c.ahead([[45.1, 6.05]]);
+  assert.strictEqual(got.failed, 0);
+  assert.strictEqual(got.fetched, boxes.length);
+  assert.ok(boxes.length >= 4 && boxes.length <= 9, String(boxes.length));
+  assert.strictEqual(boxes[0], '45,6,45.5,6.5');  // the place's own tile first
+  assert.strictEqual(new Set(boxes).size, boxes.length);
+  assert.strictEqual(pauses.length, boxes.length - 1);
+  assert.deepStrictEqual(await make().ahead([[45.1, 6.05]]), { had: boxes.length, fetched: 0, failed: 0 });
+  // while a tile elsewhere is being fetched, the route on a tile that is here is answered at once
+  let go;
+  hold = new Promise(done => { go = done; });
+  const other = make(), far = other.at([50.1, 9.1], 'ride');
+  assert.strictEqual((await other.along(ROUTE))(XMAS).stretches.length, 1);
+  go();
+  await far;
+});
+
+test('ahead: stops when Overpass does not answer, and goes on later', async t => {
+  let asked = 0, clock = 1e12, busy = true;
+  const c = setup(t, async () => { asked++; if (busy) throw new Error('busy'); return ANSWER; }, () => clock)();
+  assert.deepStrictEqual(await c.ahead([[45.1, 6.05]]), { had: 0, fetched: 0, failed: 1 });
+  assert.strictEqual(asked, 6);  // the first tile only: two servers, three times
+  busy = false;
+  assert.deepStrictEqual(await c.ahead([[45.1, 6.05]]), { had: 0, fetched: 0, failed: 1 });  // left alone for a while
+  assert.strictEqual(asked, 6);
+  clock += 6 * 60e3;
+  const later = await c.ahead([[45.1, 6.05]]);
+  assert.ok(later.fetched >= 4 && !later.failed);
 });

@@ -3,11 +3,12 @@
 // the profile shows distance, height and gradient there and moves the dot on the map (BR.hover -> "routehover"). The
 // weather strip below it (weather.js) lies on the same axis: BR.axis, and BR.scrub makes a canvas answer to pointing.
 // When the route knows its ways (route.js), a band under the profile shows the surface, and a line below says it in
-// words, with a warning about what the sport does not like.
+// words, with a warning about what the sport does not like. With no route a note says how to make one instead.
 
 (() => {
   const canvas = document.getElementById('profile-canvas'), readout = document.getElementById('profile-readout');
   const summary = document.getElementById('summary');
+  const chart = document.getElementById('profile'), none = document.getElementById('profile-none');
   const PAD = { left: 40, right: 8, top: 20, bottom: 22 };
   let at = null;  // the point pointed at
   BR.axis = PAD;
@@ -145,6 +146,8 @@
     at = null;
     readout.textContent = '';
     const r = BR.route;
+    chart.hidden = !r;
+    none.hidden = Boolean(r);
     summary.textContent = r ? `${total().toFixed(1)} km · ${r.gain} m up · ${r.loss} m down${BR.stale ? ' (old route)' : ''}`
       : BR.waypoints.length === 1 ? 'Tap the map for the next point' : 'Tap the map to start a route';
     say();

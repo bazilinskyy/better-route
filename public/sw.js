@@ -9,7 +9,8 @@
 //   policy of openstreetmap.org allows no prefetching and no "download for offline".
 // It also shows the notifications the server pushes (push.js sends them, notify.js turns them on). Each push is shown,
 // with words of its own when it cannot be read: iOS ends a subscription that receives pushes and shows nothing. A tap
-// brings up the page's Tomorrow panel. Signing out ends the subscription.
+// brings up the page's Tomorrow panel. Each push is also told to the open pages, which show it themselves (notify.js):
+// iOS may show no notification while the app is on screen. Signing out ends the subscription.
 
 const PAGE = 'br-page-1', LIB = 'br-lib-1', TILES = 'br-tiles-1', DATA = 'br-data-1';  // offline.js has these too
 const ROOT = new URL('./', self.location.href).href;  // .../routes/
@@ -132,16 +133,24 @@ async function show(data) {
   try { message = data.json(); } catch (_) { /* none, or not JSON: the plain words below */ }
   const text = v => (typeof v === 'string' ? v : '');
   const { title, body, url, tag } = message || {};
-  await self.registration.showNotification(text(title) || 'better-route', {
+  const shown = {
+    title: text(title) || 'better-route',
     body: text(body) || (text(title) ? '' : 'There is news about your trip: open the planner.'),
-    icon: 'icon-180.png', data: { url: text(url) },
-    ...(text(tag) ? { tag, renotify: true } : {})  // it takes the old one's place, and is still announced
+    url: text(url), tag: text(tag)
+  };
+  await self.registration.showNotification(shown.title, {
+    body: shown.body, icon: 'icon-180.png', data: { url: shown.url },
+    ...(shown.tag ? { tag: shown.tag, renotify: true } : {})  // it takes the old one's place, and is still announced
   });
+  await tell({ ...shown, at: Date.now() }).catch(() => {});
 }
 
+// the open windows of the page (not the login or another site's)
+const windows = async () => (await self.clients.matchAll({ type: 'window', includeUncontrolled: true })).filter(c => isFile(own(plain(c.url))));
+const tell = async pushed => (await windows()).forEach(c => c.postMessage({ pushed }));
+
 async function open(url) {
-  const pages = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-  const here = pages.find(c => isFile(own(plain(c.url))));
+  const [here] = await windows();
   if (here) {
     await here.focus().catch(() => {});
     here.postMessage({ show: 'tomorrow' });

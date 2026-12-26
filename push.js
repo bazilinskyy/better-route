@@ -1,6 +1,6 @@
 'use strict';
 // Notifications to a phone or a browser by Web Push, the sending side (public/sw.js shows them, public/notify.js turns
-// them on). create({ dataDir, contact, known, fetch, now, log }) returns { key, add, remove, count, send }. contact is
+// them on). create({ dataDir, contact, known, fetch, now, log }) returns { key, add, remove, count, send, recent }. contact is
 // how a push service can reach whoever runs this: an https or mailto address.
 //
 // The server says who it is with its own key pair (VAPID, RFC 8292), made on first use and kept in
@@ -13,13 +13,17 @@
 // req.login: { by, until }), and the page sends it again on every visit, which moves `until` on as a visit renews the
 // login itself. Once `until` has passed, or the password is no longer one (known(by) is false), the device is taken
 // off the list the next time the list is used. A device added from this computer has no login and stays.
+//
+// Every send leaves a trace, so that a message that did not arrive can be followed up: a line in the log with the time,
+// the tag and the counts, and the same for the last MAX_SENT sends in <dataDir>/push/sent.json, which recent() gives.
+// Never the words of a message, an address or a key.
 
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
 const CURVE = 'prime256v1';  // P-256
-const MAX_DEVICES = 10, MAX_ENDPOINT = 2000;
+const MAX_DEVICES = 10, MAX_ENDPOINT = 2000, MAX_SENT = 20;
 const MAX_TITLE = 80, MAX_BODY = 300, MAX_URL = 500, MAX_TAG = 64, TOPIC_LENGTH = 32;
 const RECORD_SIZE = 4096;
 const MAX_PLAIN = 3993;  // what fits in a message body of 4096 bytes, the header and the check included
@@ -79,6 +83,7 @@ const cut = (text, most) => {
 function create({ dataDir, contact, known = () => true, fetch = globalThis.fetch, now = () => Date.now(), log = console.log } = {}) {
   if (!/^(https:\/\/|mailto:)[^\s]+$/.test(String(contact))) throw new Error('contact must be an https or mailto address');
   const dir = path.join(dataDir, 'push'), vapidFile = path.join(dir, 'vapid.json'), devicesFile = path.join(dir, 'devices.json');
+  const sentFile = path.join(dir, 'sent.json');
   let pair = null;  // { publicKey (base64url), privateKey (a KeyObject) }
 
   const readJSON = file => {
@@ -163,6 +168,24 @@ function create({ dataDir, contact, known = () => true, fetch = globalThis.fetch
     return 'failed';
   }
 
+  // the last sends, the oldest first; none when there is no record or it cannot be read
+  function recent() {
+    try {
+      const list = readJSON(sentFile);
+      return Array.isArray(list) ? list.filter(s => s && Number.isFinite(s.at)) : [];
+    } catch (_) { return []; }
+  }
+
+  // one send into the log and the record; the message goes out whether or not this works
+  function trace(tag, { sent, gone, failed }) {
+    try {
+      const at = now();
+      const counts = sent + gone + failed ? `sent ${sent}, gone ${gone}, failed ${failed}` : 'no device to send to';
+      log(`[push] ${new Date(at).toISOString()} ${tag || 'message'}: ${counts}`);
+      writeJSON(sentFile, [...recent(), { at, tag, sent, gone, failed }].slice(-MAX_SENT));
+    } catch (e) { log(`[push] the record of sends cannot be written: ${e.code || e.name}`); }
+  }
+
   async function send(message) {
     const result = { sent: 0, gone: 0, failed: 0 };
     try {
@@ -179,10 +202,11 @@ function create({ dataDir, contact, known = () => true, fetch = globalThis.fetch
         if (outcome === 'gone') remove(list[i].endpoint);
       });
     } catch (e) { log(`[push] sending failed: ${e.code || e.name}`); }
+    trace(cut((message || {}).tag, MAX_TAG), result);
     return result;
   }
 
-  return { key: () => vapid().publicKey, add, remove, count: () => devices().length, send };
+  return { key: () => vapid().publicKey, add, remove, count: () => devices().length, send, recent };
 }
 
 module.exports = { create, encrypt, subscriptionOf, MAX_DEVICES };

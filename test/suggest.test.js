@@ -269,7 +269,8 @@ test('a loop that came back much too short is tried again no further out than wh
     return straight([w[0], [w[0][0] + (w[1][0] - w[0][0]) * f, w[0][1] + (w[1][1] - w[0][1]) * f]], sport);
   };
   const { suggest, calls } = setup({ plan: stub });
-  await finished(suggest, ASK);
+  const job = await finished(suggest, ASK);
+  assert.ok(job.results.length && !job.results.some(r => /^Loop/.test(r.name)), job.results.map(r => r.name).join());  // and the stubs are no suggestions
   const far = Math.max(...calls.flatMap(c => c.waypoints.map(p => Math.hypot((p[0] - START[0]) * 111.2, (p[1] - START[1]) * 78.6))));
   assert.ok(calls.some(c => c.waypoints.length === 4));
   assert.ok(far < ASK.km / 2, `${far.toFixed(0)} km from the start`);
@@ -327,4 +328,74 @@ test('popular: the share on signed routes, asked for once, and nothing when the 
   assert.strictEqual(p.share({ pts: [[48, 6], [48, 6.05]] }, net), null);  // outside what was asked for
   assert.strictEqual(await make(async () => { throw new Error('busy'); }).network([10, 10], 5, 'run'), null);
   assert.strictEqual(p.share({ pts: [[45, 6], [45, 6.05]] }, null), null);
+});
+
+test('the first climb is routed while the signed routes of the area are still asked for', async () => {
+  let known;
+  const area = new Promise(done => { known = done; });
+  const { suggest, calls } = setup({ deps: { popular: { network: () => area, share: () => 0.5 } } });
+  const { id } = suggest.start(ASK);
+  await new Promise(done => setTimeout(done, 30));
+  assert.ok(calls.length >= 1);                            // routed already
+  assert.strictEqual(suggest.view(id).results.length, 0);  // but not scored without the area
+  assert.strictEqual(suggest.view(id).state, 'running');
+  known({ area: [44, 5, 46, 7], cells: new Set(), spots: [] });
+  await suggest.wait(id);
+  const job = suggest.view(id);
+  assert.strictEqual(job.state, 'done');
+  assert.ok(job.results.length >= 3);
+  assert.ok(job.results.every(r => r.score.popularity === 0.5));
+});
+
+// a BRouter here that can say whether a way leads to a point: reach(to) -> true or false
+function withReach(leads, more = {}) {
+  const calls = [], probes = [];
+  const route = {
+    plan: async (waypoints, sport) => { calls.push(waypoints); return straight(waypoints, sport); },
+    reach: async (from, to) => {
+      if (from[0] === to[0] && from[1] === to[1]) return { ok: true, pts: [more.snapped || from] };
+      probes.push(to);
+      return { ok: leads(to) };
+    }
+  };
+  return { ...setup({ deps: { route } }), calls, probes };
+}
+
+test('on foot a corner no way leads to is tried nearer the start, and each point is asked about once', async () => {
+  const s = withReach(to => to[0] <= 45.015);
+  const job = await finished(s.suggest, { ...ASK, sport: 'trail', km: 12 });
+  assert.strictEqual(job.state, 'done');
+  assert.ok(job.results.length >= 3);
+  assert.ok(s.probes.some(p => p[0] > 45.015));                              // some corners lay too far north
+  assert.ok(s.calls.flat().every(p => p[0] <= 45.015));                      // none of them was routed through
+  assert.ok(job.results.some(r => /north/.test(r.name)));                    // the loop to the north is there, smaller
+  const keys = s.probes.map(p => p.map(v => v.toFixed(5)).join());
+  assert.strictEqual(new Set(keys).size, keys.length);
+});
+
+test('on foot a summit no path leads to is left out and told; by bike nothing is asked about', async () => {
+  const s = withReach(to => to[1] <= 6.15);
+  const job = await finished(s.suggest, { ...ASK, sport: 'trail' });
+  assert.strictEqual(job.state, 'done');
+  assert.ok(job.left.some(l => l.why.includes('Wet Pass: no path was found to it')));
+  assert.ok(s.calls.flat().every(p => p[1] <= 6.15));
+  assert.ok(job.results.some(r => /Col de Test/.test(r.name)));
+  const ride = withReach(() => false);
+  assert.strictEqual((await finished(ride.suggest, ASK)).state, 'done');
+  assert.deepStrictEqual(ride.probes, []);
+});
+
+test('on foot, when no point at all can be reached, the start is said to be cut off, and nothing is routed', async () => {
+  const s = withReach(() => false);
+  const job = await finished(s.suggest, { ...ASK, sport: 'trail' });
+  assert.strictEqual(job.state, 'failed');
+  assert.match(job.error, /cut off from the others/);
+  assert.deepStrictEqual(s.calls, []);
+});
+
+test('a start far from any road is told', async () => {
+  const far = withReach(() => true, { snapped: [45.003, 6] });
+  assert.strictEqual((await finished(far.suggest, ASK)).note, 'The start is 350 m from the nearest road: the routes begin there.');
+  assert.strictEqual((await finished(withReach(() => true).suggest, ASK)).note, '');
+  assert.strictEqual((await finished(setup().suggest, ASK)).note, '');  // no BRouter here to ask
 });

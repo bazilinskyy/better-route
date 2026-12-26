@@ -2,6 +2,8 @@
 // Which stretches of a route are closed on a day: the seasonal closures that OpenStreetMap knows, from the public
 // Overpass server, as popular.js asks it: by tiles of TILE degrees, each kept for a month in dataDir/cache/closed/, one
 // request at a time. When Overpass does not answer, the answer says so (known: false or 'part'), never "open".
+// A tile that is here is given at once, whatever else is being fetched. ahead() fetches the tiles around the places
+// you will be at soon, before a route there asks for them.
 //
 // What mappers really write (looked up in December 2026 on fifteen passes of the Alps and Norway, and in taginfo):
 //   - most passes: access:conditional=no @ (Nov-May), on every way of the road. Also with days (Oct 20-May 31), without
@@ -30,6 +32,8 @@ const SPACING_MS = 1100, AGAIN_MS = 5000, TURNS = 3;
 const REST_MS = 5 * 60e3;       // after a failure Overpass is left alone for this long
 const TILE = 0.5;               // degrees
 const MAX_TILES = 16;           // of one route; what lies beyond is not known
+const AHEAD_KM = 28;            // the tiles this far around a place are fetched ahead
+const AHEAD_MS = 5000;          // between them: nobody waits for those
 const NEAR_M = 15;              // a route this near a way, in its direction, runs on it
 const CELL = 0.001;
 const STEP_M = 25;
@@ -228,7 +232,7 @@ function* around(index, p) {
 const tileOf = p => `${Math.floor(p[0] / TILE)}_${Math.floor(p[1] / TILE)}`;
 
 // getJSON(url, query) -> the parsed answer (the tests give one)
-function create({ getJSON, dataDir, userAgent, log = console.log, now = () => Date.now(), spacing = SPACING_MS, again = AGAIN_MS }) {
+function create({ getJSON, dataDir, userAgent, log = console.log, now = () => Date.now(), spacing = SPACING_MS, again = AGAIN_MS, sleep = null }) {
   const dir = path.join(dataDir, 'cache', 'closed'), memory = new Map(), wait = ms => new Promise(done => setTimeout(done, ms));
   let queue = Promise.resolve(), last = 0, failed = -Infinity;
 
@@ -276,14 +280,31 @@ function create({ getJSON, dataDir, userAgent, log = console.log, now = () => Da
       'node["barrier"]["access:conditional"];node["mountain_pass"="yes"]["name"];);out tags geom qt;(way["highway"="tertiary"];way["highway"="unclassified"];way["highway"="track"];);out count;';
   }
 
-  // the index of a tile, or null when it is not known; one at a time
+  const fileOf = tile => path.join(dir, `${tile}.json`);
+  const stored = tile => { try { return JSON.parse(fs.readFileSync(fileOf(tile), 'utf8')); } catch (_) { return null; } };
+  function use(tile, kept) {
+    const index = indexed(kept);
+    memory.set(tile, { at: kept.at, index });
+    return index;
+  }
+  // the index of a tile of which a fresh copy is here, or null
+  function have(tile) {
+    const had = memory.get(tile);
+    if (had && now() - had.at < KEEP_MS) return had.index;
+    const kept = stored(tile);
+    return kept && now() - kept.at <= KEEP_MS ? use(tile, kept) : null;
+  }
+
+  // the index of a tile, or null when it is not known. One that is here is given at once; the others are fetched one
+  // at a time
   function load(tile) {
+    const here = have(tile);
+    if (here) return Promise.resolve(here);
     const job = queue.then(async () => {
       const had = memory.get(tile);
       if (had && now() - had.at < KEEP_MS) return had.index;
-      const file = path.join(dir, `${tile}.json`);
-      let kept = null;
-      try { kept = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (_) { /* none yet */ }
+      const file = fileOf(tile);
+      let kept = stored(tile);
       if ((!kept || now() - kept.at > KEEP_MS) && now() - failed > REST_MS) {
         try {
           kept = keep(await ask(query(tile)));
@@ -292,10 +313,7 @@ function create({ getJSON, dataDir, userAgent, log = console.log, now = () => Da
           fs.renameSync(`${file}.${process.pid}.tmp`, file);
         } catch (e) { failed = now(); log(`[closed] ${e.message}`); }  // an old copy is better than none
       }
-      if (!kept) return null;
-      const index = indexed(kept);
-      memory.set(tile, { at: kept.at, index });
-      return index;
+      return kept ? use(tile, kept) : null;
     });
     queue = job.catch(() => {});
     return job;
@@ -377,7 +395,32 @@ function create({ getJSON, dataDir, userAgent, log = console.log, now = () => Da
     };
   }
 
-  return { along, at };
+  // The tiles within AHEAD_KM of some places ([lat, lon]: where you will be soon), the nearest first, fetched unless a
+  // fresh copy is here, AHEAD_MS apart. It stops when one fails or Overpass is being left alone after a failure; the
+  // next call goes on from there. -> { had, fetched, failed }: tiles here already, fetched now, and whether one failed
+  async function ahead(points) {
+    const out = { had: 0, fetched: 0, failed: 0 }, pause = sleep || wait, tiles = new Map();
+    for (const p of points) {
+      const dLat = AHEAD_KM / 111.2, dLon = dLat / Math.max(0.2, Math.cos(p[0] * Math.PI / 180));
+      for (let y = Math.floor((p[0] - dLat) / TILE); y <= Math.floor((p[0] + dLat) / TILE); y++) {
+        for (let x = Math.floor((p[1] - dLon) / TILE); x <= Math.floor((p[1] + dLon) / TILE); x++) {
+          const far = metres(p, [(y + 0.5) * TILE, (x + 0.5) * TILE]), name = `${y}_${x}`;
+          if (!tiles.has(name) || far < tiles.get(name)) tiles.set(name, far);
+        }
+      }
+    }
+    for (const [tile] of [...tiles].sort((a, b) => a[1] - b[1])) {
+      if (have(tile)) { out.had++; continue; }
+      if (now() - failed <= REST_MS) { out.failed = 1; break; }
+      if (out.fetched) await pause(AHEAD_MS);
+      await load(tile);
+      if (!have(tile)) { out.failed = 1; break; }
+      out.fetched++;
+    }
+    return out;
+  }
+
+  return { along, at, ahead };
 }
 
 module.exports = { create, rules, verdict, words };

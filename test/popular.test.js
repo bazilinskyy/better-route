@@ -18,9 +18,10 @@ function setup(t, plan) {
   t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
   const clock = { at: Date.parse('2026-07-14T00:00:00Z') }, logs = [];
   let asked = 0;
-  const make = () => create({ dataDir, log: m => logs.push(m), now: () => clock.at, getJSON: async () => plan(++asked) });
+  const makeWith = more => create({ dataDir, log: m => logs.push(m), now: () => clock.at, getJSON: async () => plan(++asked), ...more });
+  const make = () => makeWith({});
   const files = () => { try { return fs.readdirSync(path.join(dataDir, 'cache', 'popular')); } catch (_) { return []; } };
-  return { popular: make(), make, clock, logs, files, asked: () => asked };
+  return { popular: make(), make, makeWith, clock, logs, files, asked: () => asked };
 }
 
 // an answer that comes when go() is called
@@ -103,4 +104,37 @@ test('an answer that is not JSON is told with the server, the status and its wor
   assert.strictEqual(logs.length, 1);
   assert.match(logs[0], /overpass-api\.de answered 502 with text: # 502 Gateway Timeout/);
   assert.match(logs[0], /overpass\.private\.coffee answered 200 with XML: Error : runtime error: no database near \?,\?/);
+});
+
+test('ahead: the widest area around a place, for cycling and on foot, then nothing more to fetch', async t => {
+  const s = setup(t, answer), pauses = [];
+  const ahead = s.makeWith({ sleep: async ms => { pauses.push(ms); } });
+  assert.deepStrictEqual(await ahead.ahead([HERE, HERE]), { had: 0, fetched: 2, failed: 0 });
+  assert.strictEqual(s.asked(), 2);
+  assert.deepStrictEqual(pauses, [5000]);  // between the two, not before the first
+  assert.deepStrictEqual(s.files().map(f => f.split('_')[0]).sort(), ['foot', 'ride']);
+  assert.deepStrictEqual(await ahead.ahead([HERE]), { had: 2, fetched: 0, failed: 0 });
+  // a search inside that area, of whatever size, is answered from its file
+  const net = await s.make().network([45.2, 6.3], 5, 'ride', { within: 0 });
+  assert.ok(net && net.cells.size > 0);
+  assert.ok(net.area[2] - net.area[0] > 0.4);  // the wide one's
+  assert.ok(await s.make().network(HERE, 12, 'trail', { within: 0 }));
+  assert.strictEqual(s.asked(), 2);
+  // one that reaches outside it is asked for
+  await s.make().network([45.5, 6.2], 20, 'ride');
+  assert.strictEqual(s.asked(), 3);
+  // after a month both are fetched again
+  s.clock.at += 31 * DAY;
+  assert.deepStrictEqual(await ahead.ahead([HERE]), { had: 0, fetched: 2, failed: 0 });
+});
+
+test('ahead: stops at the first failure and leaves the servers alone for a while', async t => {
+  const s = setup(t, n => { if (n <= 2) throw new Error('busy'); return answer(); });
+  const ahead = s.makeWith({ sleep: async () => {} });
+  assert.deepStrictEqual(await ahead.ahead([HERE, [47, 8]]), { had: 0, fetched: 0, failed: 1 });
+  assert.strictEqual(s.asked(), 2);  // both servers, for the first area only
+  assert.deepStrictEqual(await ahead.ahead([HERE]), { had: 0, fetched: 0, failed: 1 });
+  assert.strictEqual(s.asked(), 2);
+  s.clock.at += 16 * MIN;
+  assert.deepStrictEqual(await ahead.ahead([HERE]), { had: 0, fetched: 2, failed: 0 });
 });

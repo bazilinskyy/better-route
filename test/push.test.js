@@ -178,7 +178,7 @@ test('send: gone devices are removed, other failures counted and logged by host 
   for (const name of [...Object.keys(statuses), 'down']) push.add(device(`https://fcm.googleapis.com/${name}`));
   assert.deepStrictEqual(await push.send({ title: 'private words', body: 'b' }), { sent: 1, gone: 2, failed: 3 });
   assert.strictEqual(push.count(), 4);
-  assert.strictEqual(logs.length, 3);
+  assert.strictEqual(logs.filter(l => !/T[\d:.]+Z /.test(l)).length, 3);  // beside the line of each send
   assert.match(logs.join('\n'), /fcm\.googleapis\.com.*500/);
   assert.match(logs.join('\n'), /ECONNRESET/);
   assert.doesNotMatch(logs.join('\n'), /\/(busy|moved|down)|private words/);
@@ -186,6 +186,33 @@ test('send: gone devices are removed, other failures counted and logged by host 
   const fresh = pushes.create({ dataDir, contact: CONTACT, fetch: async () => { throw new Error('not asked'); }, log: () => {} });
   assert.deepStrictEqual(await fresh.send({ title: 'x' }), { sent: 0, gone: 0, failed: 4 });
   assert.deepStrictEqual(await fresh.send(), { sent: 0, gone: 0, failed: 4 });
+});
+
+test('send: a line in the log every time, and the last 20 in sent.json', async t => {
+  const { push, logs, clock, file } = setup(t);
+  assert.deepStrictEqual(push.recent(), []);
+  await push.send({ title: 'private words', body: 'more of them', tag: 'briefing' });
+  push.add(device('https://web.push.apple.com/secret-part'));
+  clock.at += 1000;
+  await push.send({ title: 'private words' });
+  const iso = at => new Date(at).toISOString();
+  assert.deepStrictEqual(logs, [`[push] ${iso(clock.at - 1000)} briefing: no device to send to`, `[push] ${iso(clock.at)} message: sent 1, gone 0, failed 0`]);
+  assert.deepStrictEqual(push.recent(), [{ at: clock.at - 1000, tag: 'briefing', sent: 0, gone: 0, failed: 0 }, { at: clock.at, tag: '', sent: 1, gone: 0, failed: 0 }]);
+  assert.strictEqual(fs.statSync(file('sent.json')).mode & 0o777, 0o600);
+  assert.doesNotMatch(fs.readFileSync(file('sent.json'), 'utf8'), /private|secret/);
+  for (let i = 1; i <= 25; i++) { clock.at += 1; await push.send({ title: 'x', tag: `n${i}` }); }
+  assert.deepStrictEqual(push.recent().map(s => s.tag), Array.from({ length: 20 }, (_, i) => `n${i + 6}`));
+  fs.writeFileSync(file('sent.json'), 'cut off');
+  assert.deepStrictEqual(push.recent(), []);
+});
+
+test('send: answers even when the record cannot be written', async t => {
+  const { push, logs, file } = setup(t);
+  push.add(device());
+  fs.mkdirSync(file('sent.json'), { recursive: true });  // a folder where the file goes
+  assert.deepStrictEqual(await push.send({ title: 'x' }), { sent: 1, gone: 0, failed: 0 });
+  assert.deepStrictEqual(push.recent(), []);
+  assert.ok(logs.some(l => /record of sends cannot be written/.test(l)));
 });
 
 // --- the worker ---
@@ -226,6 +253,21 @@ test('worker: every push shows a notification, with or without words', async () 
   assert.deepStrictEqual(full, { title: 'Tomorrow', body: 'start 08:30', icon: 'icon-180.png', data: { url: './#tomorrow' }, tag: 'briefing', renotify: true });
   assert.strictEqual(plain.length, 3);
   for (const n of plain) assert.ok(n.title === 'better-route' && n.body && !('tag' in n));
+});
+
+test('worker: the open page is told of a push, after the notification; a failure to tell does not stop it', async () => {
+  const told = [];
+  let w = null;
+  const page = url => ({ url, postMessage: m => told.push([url, w.shown.length, JSON.parse(JSON.stringify(m))]) });
+  w = worker({ pages: [page(`${ROOT}login`), page('https://planner.example/other/'), page(`${ROOT}#week`)] });
+  await w.fire('push', { data: { json: () => ({ title: 'Tomorrow', body: 'start 08:30', url: './#tomorrow', tag: 'briefing' }) } });
+  const [[url, shownBefore, { pushed: { at, ...pushed } }]] = told;
+  assert.deepStrictEqual([told.length, url, shownBefore], [1, `${ROOT}#week`, 1]);
+  assert.deepStrictEqual(pushed, { title: 'Tomorrow', body: 'start 08:30', url: './#tomorrow', tag: 'briefing' });
+  assert.ok(Math.abs(Date.now() - at) < 60e3);
+  const broken = worker({ pages: [{ url: ROOT, postMessage: () => { throw new Error('gone'); } }] });
+  await broken.fire('push', { data: null });
+  assert.strictEqual(broken.shown.length, 1);
 });
 
 test('worker: a tap brings the open page forward, else opens one inside its own scope', async () => {

@@ -123,7 +123,7 @@
     if (search !== id) return;
     tries = 0;
     show(id, job.results);
-    left.replaceChildren(...(job.left || []).map(l => BR.el('li', { textContent: `Left out: ${l.why.join('; ')}` })));
+    left.replaceChildren(...(job.note ? [BR.el('li', { textContent: job.note })] : []), ...(job.left || []).map(l => BR.el('li', { textContent: `Left out: ${l.why.join('; ')}` })));
     if (job.state === 'running') {
       bar.value = job.requests / job.of;
       say.textContent = `${job.step} (${job.requests} of at most ${job.of})`;
@@ -131,7 +131,7 @@
       return;
     }
     over();
-    say.textContent = job.state === 'failed' ? job.error : job.results.length ? '' : (job.left || []).length ? 'Nothing found with open roads.' : 'Nothing found.';
+    say.textContent = job.state === 'failed' ? job.error : job.results.length ? '' : (job.left || []).length ? 'Nothing found: what was left out is below.' : 'Nothing found.';
   }
   document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
 

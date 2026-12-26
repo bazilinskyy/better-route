@@ -6,7 +6,8 @@
 // and when that one cannot be reached, the public server (https://brouter.de/brouter), which can take many seconds: at most about
 // one request a second with an identifying User-Agent, one at a time. What the one here says with the map at hand
 // stands (no way between the points, or none found within ANSWER_MS): the public server has the same map and is not
-// asked. atOnce() says how many routes may be asked for at once (suggest.js routes its candidates so).
+// asked. atOnce() says how many routes may be asked for at once (suggest.js routes its candidates so), and reach()
+// asks the one here only whether a way exists between two points, waiting a few seconds at most.
 // The running profile can take a quarter of a minute in steep country, where the trail profile takes a fraction of a
 // second. So when the BRouter here has not answered a run within SLOW_MS, the route is drawn with the trail profile
 // instead and says so (stand_in: 'trail'); it is not kept. The running one is worked out to the end meanwhile and
@@ -218,18 +219,18 @@ function create({ getJSON = fetchJSON, dataDir, userAgent, spacing = SPACING_MS,
   const late = new Map();  // cache file -> the answer of the BRouter here that is still being waited for
 
   // the BRouter on this computer: not queued, as it serves nobody else; null when it cannot answer this one
-  async function here(waypoints, query) {
+  async function here(waypoints, query, quiet) {
     if (segments) {
       const names = segments.needed(waypoints);
       if (!segments.ready(names)) { segments.want(names); return null; }
     }
-    return ask(query);
+    return ask(query, quiet);
   }
-  async function ask(query) {
+  async function ask(query, quiet = false) {
     try { return await getJSON(`${local}?${query}`, {}); } catch (e) {
       const missing = /datafile (\w+)\.rd5 not found/.exec(e.message);
       if (missing && segments) segments.want([missing[1]]);
-      else log(`[route] the BRouter here: ${e.message}`);
+      else if (!quiet) log(`[route] the BRouter here: ${e.message}`);
       // what it says with the map at hand stands (no way there, or none found in all that time): the public server
       // has the same map and is not asked. It is asked when the one here lacks a file or cannot be reached
       if (missing) return null;
@@ -318,6 +319,25 @@ function create({ getJSON = fetchJSON, dataDir, userAgent, spacing = SPACING_MS,
     return withWays({ sport, pts, km: distances(pts), ...climbing(pts), ...(standIn ? { stand_in: standIn } : {}) }, ways);
   }
 
+  // Is there a way from one point to another for this sport? Asked of the BRouter here alone (nothing kept, no stand-in,
+  // never the public server) and waited for `ms`: a way that exists is found in well under a second, while a point no
+  // way leads to keeps it searching for minutes. -> { ok: true, pts } (the first point is where it put the start: it
+  // begins at the nearest road or path, however far that is; the same point twice asks only that), { ok: false } when
+  // it found no way or has not answered by then, or null when the one here cannot say (there is none, it lacks a map
+  // file or is down)
+  async function reach(from, to, sport, ms) {
+    if (!local || !Object.hasOwn(PROFILES, sport) || !isPoint(from) || !isPoint(to)) return null;
+    const lonlats = [from, to].map(p => `${p[1].toFixed(6)},${p[0].toFixed(6)}`).join('%7C');
+    let timer;
+    const answer = await Promise.race([here([from, to], `lonlats=${lonlats}&profile=${PROFILES[sport]}&alternativeidx=0&format=geojson`, true),
+      new Promise(done => { timer = setTimeout(done, ms, undefined); })]);
+    clearTimeout(timer);
+    if (answer === null) return null;
+    const coords = answer && !answer.failed && answer.features && answer.features[0] && answer.features[0].geometry && answer.features[0].geometry.coordinates;
+    if (!Array.isArray(coords) || !coords.length || !coords.every(c => Number.isFinite(c[0]) && Number.isFinite(c[1]))) return { ok: false };
+    return { ok: true, pts: coords.map(c => [round(c[1], 6), round(c[0], 6)]) };
+  }
+
   // how many routes through these points may be asked for at once: some with the BRouter on this computer when it has
   // their map files, one otherwise (the public server is asked one at a time)
   const atOnce = (waypoints, sport) => (local && (!segments || segments.ready(segments.needed(waypoints))) ? AT_ONCE[sport] || 1 : 1);
@@ -370,7 +390,7 @@ function create({ getJSON = fetchJSON, dataDir, userAgent, spacing = SPACING_MS,
   }
 
   // asked: how often the public server was asked so far (who asks a lot paces itself by it)
-  return { plan, atOnce, list, get, save, remove, asked: () => asked };
+  return { plan, atOnce, reach, list, get, save, remove, asked: () => asked };
 }
 
 module.exports = { create, fetchJSON, PROFILES, metres, distances, climbing, wayOf, summarise };

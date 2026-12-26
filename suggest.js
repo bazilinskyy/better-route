@@ -19,9 +19,16 @@
 // high up in the cold months gets a warning and is worth SNOWED. A search waits CLOSED_MS in all for the closures
 // of its area; what comes later is kept by closed.js for the next search.
 //
+// On foot, a corner of a loop or a summit can lie where no path leads (a rock face, a glacier), and BRouter then
+// searches for minutes. With a BRouter on this computer each such point is first asked about by itself (route.reach,
+// PROBE_MS): a corner without a way is tried once more nearer the start, a summit without one is left out and told.
+// When no point at all can be reached, the start is what is cut off, and the search says so. BRouter begins a route
+// at the road or path nearest the start, however far that is: view().note tells when it is far.
+//
 // It takes a minute or two with BRouter's public server (asked every PAUSE_MS at most) and seconds with a BRouter on
-// this computer, which routes a few candidates at once (route.atOnce; one not routed within PATIENCE_MS is given up),
-// so it is a job: start() answers at once with its id, job() tells the progress and the results so
+// this computer, which routes a few candidates at once (route.atOnce; one not routed within PATIENCE_MS is given up).
+// The signed routes of the area are asked for at the start and the first climbs are routed meanwhile; only what
+// needs them (the loops' corners, a route's score) waits, AREA_MS at most. So it is a job: start() answers at once with its id, job() tells the progress and the results so
 // far, stop() ends it with what it has. One job runs at a time: a new one stops the one before; busy() says whether one is running (brief.js waits for that).
 
 const crypto = require('crypto');
@@ -48,6 +55,10 @@ const CLOSED_MS = 25000;        // all the waiting of one search for the closed 
 // a candidate the BRouter here has not routed by then is given up: a corner it cannot reach takes it minutes, where a
 // way on foot that exists is found in a second or two and a long ride in the mountains in twenty
 const PATIENCE_MS = { ride: 30000, run: 12000, trail: 8000 };
+const PROBE_MS = 3000;          // a way on foot to a point is found by the BRouter here in well under a second, if there is one
+const PULL = 0.6;               // a corner without a way is tried again this much of the way out
+const LOST = 4;                 // points without a way, and none with one: the start is cut off
+const START_FAR_M = 150;        // a start this far from the nearest road or path is told
 const CACHED_MS = 60;           // an answer this quick came from the cache: no pause after it (when route.js cannot say who was asked)
 const JOBS_KEPT = 5;
 
@@ -56,6 +67,7 @@ const ON_CLIMB_KM = 0.4;        // a route goes over a climb when it passes its 
 const DETOUR = { ride: 1.45, run: 1.35, trail: 1.45 };  // road over straight line, before anything is learned
 const SPUR_KM = 0.3;            // a loop's detour to a corner and back along the same road is cut off from this length
 const SAME = 0.8;               // two routes sharing this much are one
+const STUB = 0.25;              // a loop this small a part of what was asked is no suggestion: its corners led nowhere
 const LIMITS = { ride: { km: [5, 400] }, run: { km: [2, 100] }, trail: { km: [2, 100] } };
 const HOURS = [0.5, 24];
 const GAIN_PER_KM = { ride: 20, run: 20, trail: 60 };  // m: this much climbing is full marks
@@ -165,7 +177,7 @@ function weatherWhy(wx, best, offset) {
   return out.slice(0, 4);
 }
 
-function create({ route, style, wx, fresh, cairn, popular = null, closed = null, pause = PAUSE_MS, patience = null, closedMs = CLOSED_MS, now = () => Date.now(), log = console.log }) {
+function create({ route, style, wx, fresh, cairn, popular = null, closed = null, pause = PAUSE_MS, patience = null, closedMs = CLOSED_MS, probeMs = PROBE_MS, now = () => Date.now(), log = console.log }) {
   const jobs = new Map(), when = starts.create({ wx, style, now });
 
   // --- what is asked ---
@@ -360,8 +372,19 @@ function create({ route, style, wx, fresh, cairn, popular = null, closed = null,
         return await popular.network(middle, straight / 2 + Math.max(3, (size || straight) / DETOUR[q.sport] / 2.6), q.sport, { within: AREA_MS });
       } catch (e) { log(`[suggest] popularity: ${e.message}`); return null; }
     };
-    const [net, offset] = await Promise.all([signed(), when.offsetOf({ sport: q.sport, pts: [[...q.start, null]], km: [0] })]);
+    // the area is not waited for here: what needs it waits (the loops' corners, a score), the first climbs do not
+    const area = signed();
+    let net = null;
+    const offset = await when.offsetOf({ sport: q.sport, pts: [[...q.start, null]], km: [0] });
     if (stopped()) return;
+
+    // where the start lies on the map
+    if (route.reach) {
+      const at = await Promise.resolve(route.reach(q.start, q.start, q.sport, probeMs)).catch(() => null);
+      const off = at && at.ok ? km(q.start, at.pts[0]) * 1000 : 0;
+      if (off >= START_FAR_M) job.note = `The start is ${off < 950 ? `${Math.round(off / 50) * 50} m` : `${(off / 1000).toFixed(1)} km`} from the nearest ${q.sport === 'ride' ? 'road' : 'path'}: the routes begin there.`;
+      if (stopped()) return;
+    }
 
     let factor = DETOUR[q.sport], lastAsk = 0, seq = 0;
     const learnt = f => Math.max(1.05, Math.min(3, f));  // road over straight line, as far as it is believed
@@ -462,6 +485,8 @@ function create({ route, style, wx, fresh, cairn, popular = null, closed = null,
         leave(c.name, bad.map(s => s.short), climbsOn(r, cairn.climbs()).filter(x => bad.some(s => x.i >= s.i && x.i <= s.j)).map(x => x.climb.id));
         return { r, length };
       }
+      net = await area;
+      if (stopped()) return null;
       tell(`Weather: ${c.name}`);
       let s;
       try { s = await score(r, q, asked, net, offset, open.map(d => d.day), open[0].shut); } catch (e) { failures.push(e.message); log(`[suggest] score: ${e.message}`); return null; }
@@ -507,7 +532,48 @@ function create({ route, style, wx, fresh, cairn, popular = null, closed = null,
       best.c.climbs.forEach(id => used.set(id, (used.get(id) || 0) + 1));
       return best.c;
     };
-    const ways = q.to ? [{ alternative: 1 }, { side: 1 }, { side: -1 }, { alternative: 2 }] : directions(q, size, net).map(k => ({ k }));
+    let ways = null;  // the other ways, listed once the area is known (pick() waits for it)
+    const listWays = () => (q.to ? [{ alternative: 1 }, { side: 1 }, { side: -1 }, { alternative: 2 }] : directions(q, size, net).map(k => ({ k })));
+
+    // On foot: can the points of a candidate be reached at all? Each is asked about once, one after another (a point
+    // without a way keeps a thread of BRouter busy for minutes). -> the candidate, a loop with its lost corners moved
+    // nearer, or null when it is left out
+    const onFoot = q.sport !== 'ride', tried = new Map();
+    let reached = 0, lost = 0;
+    function leads(p) {
+      const key = `${p[0].toFixed(5)},${p[1].toFixed(5)}`;
+      if (!tried.has(key)) tried.set(key, Promise.resolve().then(() => route.reach(q.start, p, q.sport, probeMs)).then(got => {
+        if (got) { if (got.ok) reached++; else lost++; }
+        return got ? got.ok : null;  // null: not known, which is no reason to leave it out
+      }, () => null));
+      return tried.get(key);
+    }
+    async function sound(c) {
+      if (!onFoot || !route.reach || !c.via.length) return c;
+      tell(`Looking for a way: ${c.name}`);
+      const from = q.to ? [(q.start[0] + q.to[0]) / 2, (q.start[1] + q.to[1]) / 2] : q.start, via = [];
+      for (const p of c.via) {
+        let at = p, ok = await leads(p);
+        if (ok === false && c.kind === 'direction') {
+          at = [from[0] + (p[0] - from[0]) * PULL, from[1] + (p[1] - from[1]) * PULL];
+          ok = await leads(at);
+        }
+        if (stopped()) return null;
+        if (ok === false) {
+          if (!reached && lost >= LOST && !job.found.length) throw fail(502, 'no way was found from the start to anywhere around it: it may lie on a path that is cut off from the others. Move the start onto a road or a path.');
+          if (c.kind === 'climb' && c.climbs.length === 1) leave(c.name, [`${c.name}: no path was found to it`], c.climbs);
+          return null;
+        }
+        via.push(at);
+      }
+      return via.every((p, i) => p === c.via[i]) ? c : { ...c, via, line: along([q.start, ...via, end]) };
+    }
+    // a candidate that passed is routed, unless the others have used up the requests meanwhile
+    const room = () => job.requests < MAX_REQUESTS - 1;
+    async function tryClimb(c) {
+      const ok = await sound(c);
+      return ok && room() ? attempt(ok) : null;
+    }
     // the next of the other ways, its routing begun: -> a promise of its end, or false when there are no more
     function nextWay() {
       for (let w; (w = ways.shift());) {
@@ -519,11 +585,13 @@ function create({ route, style, wx, fresh, cairn, popular = null, closed = null,
       return false;
     }
     async function tryWay(c, make) {
-      const got = await attempt(c);
+      c = await sound(c);
+      const got = c && room() ? await attempt(c) : null;
       if (got && got.found && fits(got.ratio) < 0.3) {  // much too long or short: once more, with what is known now
         // (within what `factor` may be: a stub of a route would send the corners hundreds of km out)
-        const again = make(learnt(got.length / c.line)), better = again && await attempt(again);
+        const made = make(learnt(got.length / c.line)), again = made && await sound(made), better = again && await attempt(again);
         if (better && better.found && fits(better.ratio) > fits(got.ratio)) job.found = job.found.filter(f => f !== got.found);
+        for (const g of [got, better]) if (g && g.found && g.ratio < STUB) job.found = job.found.filter(f => f !== g.found);
       }
     }
 
@@ -533,11 +601,12 @@ function create({ route, style, wx, fresh, cairn, popular = null, closed = null,
     async function pick() {  // -> { end: the promise of the attempt begun }, or null when there is nothing more to try
       if (stopped() || job.requests >= MAX_REQUESTS - 1 || job.found.length >= ENOUGH) return null;
       const climb = turn++ % 5 < 3 ? await nextClimb() : null;
-      if (climb) return { end: attempt(climb) };
+      if (climb) return { end: tryClimb(climb) };
+      if (!ways) { net = await area; ways = listWays(); }
       const way = stopped() ? false : nextWay();
       if (way) return { end: way };
       const c = await nextClimb();
-      return c ? { end: attempt(c) } : null;
+      return c ? { end: tryClimb(c) } : null;
     }
     const lane = async () => { for (let next; (next = await picking(pick));) await next.end; };
     await Promise.all(Array.from({ length: lanes }, lane));
@@ -563,7 +632,7 @@ function create({ route, style, wx, fresh, cairn, popular = null, closed = null,
   function view(id) {
     const j = jobs.get(id);
     if (!j) return null;
-    return { id: j.id, state: j.state, step: j.step, requests: j.requests, of: MAX_REQUESTS, seconds: j.seconds ?? null, error: j.error,
+    return { id: j.id, state: j.state, step: j.step, requests: j.requests, of: MAX_REQUESTS, seconds: j.seconds ?? null, error: j.error, note: j.note || '',
       left: j.left.slice(0, LEFT_KEPT), results: j.found.slice(0, KEEP).map(({ route: _r, ...f }) => f) };
   }
 

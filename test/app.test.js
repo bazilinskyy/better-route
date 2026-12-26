@@ -272,11 +272,14 @@ test('a route that takes too long is said to, in time; asked again it is there',
 });
 
 test('notifications: the key, a device added and removed, a test message; not there without the module', async t => {
-  const seen = [];
+  const seen = [], sends = [];
   const push = { key: () => 'KEY', count: () => seen.filter(s => s[0] === 'add').length, add: s => { if (!s) throw Object.assign(new Error('not an address of a push service'), { status: 400 }); seen.push(['add', s]); },
+    recent: () => sends,
     remove: e => { seen.push(['remove', e]); return true; }, send: async m => { seen.push(['send', m]); return { sent: 1, gone: 0, failed: 0 }; } };
   const { ask } = await setup(t, { push });
-  assert.deepStrictEqual((await ask('push')).json, { key: 'KEY', devices: 0 });
+  assert.deepStrictEqual((await ask('push')).json, { key: 'KEY', devices: 0, last: null });
+  sends.push({ at: 1, tag: 'test', sent: 1, gone: 0, failed: 0 }, { at: 2, tag: 'briefing', sent: 0, gone: 0, failed: 1 });
+  assert.deepStrictEqual((await ask('push')).json.last, sends[1]);
   assert.strictEqual((await ask('push', 'POST', {})).status, 400);
   assert.deepStrictEqual((await ask('push', 'POST', { subscription: { endpoint: 'https://web.push.apple.com/x' } })).json, { ok: true, devices: 1 });
   assert.deepStrictEqual((await ask('push/test', 'POST', {})).json, { sent: 1, gone: 0, failed: 0 });

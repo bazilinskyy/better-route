@@ -293,9 +293,9 @@ function create({ cairn, route, style, wx, fresh, suggest, pois = { near: async 
   api.delete('/suggestions/:id', (req, res) => { if (suggest.stop(req.params.id)) res.json({ ok: true }); else res.status(404).json({ error: 'this search is over' }); });
 
   // notifications to this phone or browser (push.js; public/notify.js turns them on): the server's key and how many
-  // devices get them, a device added or taken away, and a message to try it
+  // devices get them and what was last sent, a device added or taken away, and a message to try it
   api.use('/push', (_req, res, next) => { if (push) next(); else res.status(404).json({ error: 'not found' }); });
-  api.get('/push', (_req, res) => res.json({ key: push.key(), devices: push.count() }));
+  api.get('/push', (_req, res) => res.json({ key: push.key(), devices: push.count(), last: push.recent().slice(-1)[0] || null }));
   api.post('/push', wrap((req, res) => { push.add((req.body || {}).subscription, req.login); res.json({ ok: true, devices: push.count() }); }));
   api.delete('/push', wrap((req, res) => { push.remove((req.body || {}).endpoint); res.json({ ok: true }); }));
   api.post('/push/test', wrap(async (_req, res) => res.json(await push.send({
@@ -377,10 +377,11 @@ function main() {
   const route = require('./route').create({ dataDir, userAgent, local, segments });
   // its map files: once a day the old ones are brought up to date, and those around the stays of the next two weeks
   // are fetched before a route there is asked for
+  const day = ms => new Date(Date.now() + ms).toISOString().slice(0, 10);
+  const soon = () => cairn.places(day(0)).filter(s => s.start <= day(14 * 864e5)).map(s => [s.lat, s.lon]);  // where you sleep in the next two weeks
   if (segments) {
-    const day = ms => new Date(Date.now() + ms).toISOString().slice(0, 10);
     const maps = () => {
-      try { segments.ahead(cairn.places(day(0)).filter(s => s.start <= day(14 * 864e5)).map(s => [s.lat, s.lon])); } catch (e) { console.error(`[segments] ${e.message}`); }
+      try { segments.ahead(soon()); } catch (e) { console.error(`[segments] ${e.message}`); }
       segments.refresh().catch(e => console.error(`[segments] ${e.message}`));
     };
     setTimeout(maps, 5 * 60e3).unref();
@@ -392,6 +393,22 @@ function main() {
   const popular = require('./popular').create({ dataDir, userAgent });
   const closed = require('./closed').create({ dataDir, userAgent });
   const suggest = require('./suggest').create({ route, style, wx, fresh, cairn, popular, closed });
+  // The signed routes and the closed roads around those stays are fetched ahead too, so that a search on arrival need
+  // not wait for Overpass, which is often busy: looked at every few hours, and each time only what is not here yet
+  let fetching = false;
+  const around = async () => {
+    if (fetching) return;
+    fetching = true;
+    for (const [what, source] of [['signed routes', popular], ['closed roads', closed]]) {
+      try {
+        const { had, fetched, failed } = await source.ahead(soon());
+        if (fetched || failed) console.log(`[ahead] ${what}: ${fetched} fetched, ${had} here already${failed ? ', the rest when Overpass answers' : ''}`);
+      } catch (e) { console.error(`[ahead] ${what}: ${e.message}`); }
+    }
+    fetching = false;
+  };
+  setTimeout(around, 7 * 60e3).unref();
+  setInterval(around, 6 * 3600e3).unref();
   const pois = require('./pois').create({ dataDir, userAgent });
 
   // your style and the ridden roads are worked out here, not while the page waits: now, and when cairn has new activities

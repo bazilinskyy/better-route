@@ -286,3 +286,33 @@ test('an answer that ends by closing the connection, as a BRouter of your own gi
   server.close();
   await assert.rejects(routes.fetchJSON(`${here}?gone`, {}), e => e.status === 502 || e.code === 'ECONNREFUSED');
 });
+
+test('reach: whether the BRouter here finds a way, in time, without the cache or the public server', async t => {
+  const HERE = 'http://127.0.0.1:17777/brouter', logs = [];
+  let mode = 'way';
+  const { route, calls, dir } = setup(t, async (_n, url) => {
+    assert.ok(url.startsWith(HERE), url);
+    if (mode === 'none') throw new Error('BRouter: target island detected for section 0');
+    if (mode === 'slow') return new Promise(done => setTimeout(done, 200, GEOJSON));
+    if (mode === 'file') throw new Error('BRouter: datafile E10_N45.rd5 not found');
+    if (mode === 'down') throw new Error('connect ECONNREFUSED');
+    return GEOJSON;
+  }, { local: HERE, log: m => logs.push(m) });
+  const got = await route.reach(WAYPOINTS[0], WAYPOINTS[1], 'trail', 1000);
+  assert.strictEqual(got.ok, true);
+  assert.deepStrictEqual(got.pts[0], [50, 10]);
+  assert.match(calls[0].url, /lonlats=10\.000000,50\.000000%7C10\.000000,50\.005000&profile=hiking-mountain/);
+  assert.strictEqual(fs.existsSync(path.join(dir, 'cache', 'brouter')), false);  // nothing kept
+  mode = 'none';
+  assert.deepStrictEqual(await route.reach(WAYPOINTS[0], WAYPOINTS[1], 'trail', 1000), { ok: false });
+  mode = 'slow';
+  assert.deepStrictEqual(await route.reach(WAYPOINTS[0], WAYPOINTS[1], 'run', 20), { ok: false });
+  mode = 'file';
+  assert.strictEqual(await route.reach(WAYPOINTS[0], WAYPOINTS[1], 'trail', 1000), null);
+  mode = 'down';
+  assert.strictEqual(await route.reach(WAYPOINTS[0], WAYPOINTS[1], 'trail', 1000), null);
+  assert.deepStrictEqual(logs, []);  // asked quietly
+  assert.strictEqual(route.asked(), 0);
+  assert.strictEqual(await setup(t).route.reach(WAYPOINTS[0], WAYPOINTS[1], 'trail', 1000), null);  // no BRouter here
+  await new Promise(done => setTimeout(done, 220));
+});

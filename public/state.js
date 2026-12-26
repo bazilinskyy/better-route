@@ -9,6 +9,8 @@
 // answers): what was last received about your places, saved routes and the current route is given again, marked with
 // .kept (true) and .at (when it came; every answer has it), and BR.asOf says so in words. A request that has no kept
 // answer fails with .offline (true). Nothing that changes something is ever answered from what was kept.
+//
+// Also the tabs and panels of the sheet, folding it, and the height you drag it to.
 
 const BR = (() => {
   const KEY = 'better-route';
@@ -215,19 +217,75 @@ const BR = (() => {
   // iOS can leave the page pushed up after the keyboard closes, with the map and the tabs out of reach
   addEventListener('focusout', () => setTimeout(() => { if (!/^(INPUT|SELECT|TEXTAREA)$/.test((document.activeElement || {}).tagName || '')) scrollTo(0, 0); }, 100));
   // folded, the sheet is its summary and tabs only and the map has the screen: by Close, the summary, or the open tab
+  // (or by dragging the summary down)
   const isFolded = () => document.getElementById('sheet').classList.contains('folded');
+  // Dragging the summary up or down sets the sheet's height, kept as a share of the window's; dragged down to near its
+  // folded height, it folds. A movement of less than SLOP is a tap
+  const HEIGHT_KEY = `${KEY}-sheet`, SHEET_MIN = 120, MAP_MIN = 120, SNAP = 60, SLOP = 6;
+  const sheet = document.getElementById('sheet'), body = document.getElementById('sheet-body'), head = document.getElementById('summary');
+  let share = null, drag = null, dragged = false;
+  try { const v = Number(localStorage.getItem(HEIGHT_KEY)); if (v > 0 && v < 1) share = v; } catch (_) { /* storage is off */ }
+  // what the sheet is without its body, as when folded
+  const headHeight = () => {
+    const css = getComputedStyle(sheet);
+    return [...sheet.children].reduce((sum, c) => sum + (c === body ? 0 : c.offsetHeight), parseFloat(css.paddingBottom) + parseFloat(css.borderTopWidth));
+  };
+  const limited = (h, least = Math.max(SHEET_MIN, headHeight())) => Math.max(least, Math.min(h, innerHeight - MAP_MIN));
+  // h px, or null for the height style.css gives it
+  const size = h => Object.assign(sheet.style, h === null ? { height: '', maxHeight: '' } : { height: `${h}px`, maxHeight: 'none' });
+  const fit = () => size(share === null || isFolded() ? null : limited(share * innerHeight));
+  addEventListener('resize', fit);
+
+  head.addEventListener('pointerdown', e => {
+    if (!e.isPrimary || e.button !== 0) return;
+    dragged = false;
+    drag = { id: e.pointerId, y: e.clientY, from: sheet.offsetHeight, folded: isFolded(), moved: false };
+    head.setPointerCapture(e.pointerId);
+  });
+  head.addEventListener('pointermove', e => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const up = drag.y - e.clientY;
+    if (!drag.moved) {
+      if (Math.abs(up) < SLOP || (drag.folded && up < 0)) return;  // folded, there is nothing to drag down
+      drag.moved = true;
+      if (drag.folded) BR.fold(false);
+    }
+    drag.least = headHeight();
+    drag.h = limited(drag.from + up, drag.least);
+    size(drag.h);
+  });
+  // done: kept is false when the browser took the pointer away, and then all is as before
+  function drop(e, kept) {
+    if (!drag || e.pointerId !== drag.id) return;
+    const { moved, folded, h, least } = drag;
+    drag = null;
+    dragged = moved;
+    if (!moved) return;
+    if (!kept) { if (folded) BR.fold(true); else fit(); return; }
+    if (h < least + SNAP) { BR.fold(true); return; }
+    share = h / innerHeight;
+    try { localStorage.setItem(HEIGHT_KEY, String(share)); } catch (_) { /* storage is off */ }
+  }
+  head.addEventListener('pointerup', e => drop(e, true));
+  head.addEventListener('pointercancel', e => drop(e, false));
+
   BR.fold = folded => {
-    document.getElementById('sheet').classList.toggle('folded', folded);
+    sheet.classList.toggle('folded', folded);
     document.getElementById('summary').setAttribute('aria-expanded', String(!folded));
     document.getElementById('fold').hidden = folded;
     document.querySelectorAll('#tabs button').forEach(b => b.setAttribute('aria-pressed', String(!folded && b.dataset.panel === shown)));
+    fit();
   };
   document.getElementById('fold').addEventListener('click', () => BR.fold(true));
 
   document.querySelectorAll('#tabs button').forEach(b => b.addEventListener('click', e => {
     if (e.isTrusted && b.dataset.panel === shown && !isFolded()) BR.fold(true); else BR.openPanel(b.dataset.panel);
   }));
-  document.getElementById('summary').addEventListener('click', () => BR.fold(!isFolded()));
+  head.addEventListener('click', e => {
+    const after = dragged && e.detail !== 0;  // the click that ends a drag (a key's click has no detail)
+    dragged = false;
+    if (!after) BR.fold(!isFolded());
+  });
   BR.openPanel('profile');
 
   // the links that depend on the server's settings: cairn's address (config "cairn_url") and "Sign out"

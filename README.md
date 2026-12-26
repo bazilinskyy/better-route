@@ -78,7 +78,9 @@ The page has six tabs: Profile, Saved, Suggest, Pace, Week and Tomorrow.
 - `closed.js`: seasonal road closures from OpenStreetMap. It asks the public Overpass server by area and keeps the
   answer for a month in `data/cache/closed/`. A road closed to cars in winter counts as closed for a bike too,
   because nobody clears it. Within three weeks of a winter closure it says "check", as passes open and shut with
-  the snow. When Overpass does not answer, the page says that closed roads are not known.
+  the snow. When Overpass does not answer, the page says that closed roads are not known. The areas around the stays
+  of the next two weeks are fetched ahead, a few at a time every six hours until all are here, so they are known on
+  arrival even on a day Overpass is busy.
 - `pois.js`: water, food and huts along the line of a route, from the public Overpass server. The places are cached
   for 30 days in `data/cache/pois/`. When Overpass is busy the list can be incomplete.
 - `fresh.js`: new roads. It marks the map cells (about 27 m) that your past activities passed through, and reports
@@ -98,7 +100,12 @@ The page has six tabs: Profile, Saved, Suggest, Pace, Week and Tomorrow.
   triangles towards the compass points, and through BRouter's alternatives, routes each with BRouter, and scores
   them. It takes a minute or two with BRouter's public server, which is asked at most every 3 seconds, and well
   under a minute with a BRouter on this computer, which routes three candidates at once (two for a run) and gives up
-  one that takes over 30 seconds, or about 10 on foot (a corner BRouter cannot reach keeps it searching for minutes). It waits 25 seconds
+  one that takes over 30 seconds, or about 10 on foot. On foot it first asks that BRouter whether a way leads to each
+  corner of a loop and to each summit at all (3 seconds at most each; one that exists is found in a fraction of a
+  second, one that does not keeps BRouter searching for minutes): a corner without a way is tried once more nearer
+  the start, a summit without one is left out and listed, and when nothing can be reached the search says that the
+  start is cut off. A start far from any road or path is told, as the routes begin at the nearest one. The first
+  climbs are routed while the signed routes of the area are still being asked for. It waits 25 seconds
   in all for the closed roads of a new area; after that they count as not known, and are there for the next search. A search runs
   as a job: the start call answers at once with an id, and the page polls for progress. One job runs at a time.
   Routes over closed roads are left out and listed with the reason.
@@ -106,7 +113,9 @@ The page has six tabs: Profile, Saved, Suggest, Pace, Week and Tomorrow.
   signed cycling or hiking routes of an area, once a month per area, cached in `data/cache/popular/`. It is used
   to put the corners of suggested loops on real ways. A search waits for it 8 seconds at most; the answer, when it
   comes later, is kept for the next search, and after a failure the area is not asked for again for 15 minutes. If
-  Overpass does not answer, the popularity part is simply left out.
+  Overpass does not answer, the popularity part is simply left out. The widest area (about 28 km each way) around
+  each stay of the next two weeks is fetched ahead, for cycling and on foot, and a search anywhere inside it is
+  answered from that file.
 - `starts.js`: the clock. It turns times into the local day and time of the route's start, using Open-Meteo's
   offset for the start point, and finds the best start of each day.
 - `week.js`: the plan of a trip. It takes each route's best start per day (from `starts.js`) and its closed
@@ -311,7 +320,7 @@ All routes are under `/routes/api/`. Answers are JSON, except the exports.
 | DELETE `/suggestions/:id` | Stops a search with the results it has. |
 | POST `/week/route` | One route's best start and closures per day. |
 | POST `/week` | The assignment of routes to days. |
-| GET `/push` | The server's key for notifications, and how many devices get them. |
+| GET `/push` | The server's key for notifications, how many devices get them, and what was last sent. |
 | POST `/push` | Adds this device (the browser's push subscription). |
 | DELETE `/push` | Takes a device away. |
 | POST `/push/test` | Sends a test notification to every device. |
@@ -368,8 +377,8 @@ data, tracks, saved routes and caches. The repository holds no personal data: it
 - The weather is a forecast and says nothing about the road itself.
 - Suggestions use Overpass, and BRouter's public server unless you run a BRouter of your own, and take up to a minute or two. They can be slow or fail when those servers are busy.
 - Without a BRouter of your own, a route can take 5 to 20 seconds or more, and longer with every point you add.
-- Added to a phone's Home Screen the page runs as an app, without a browser's buttons: each tab opened is a step back for the phone's back gesture (swipe from the left edge on an iPhone), links to other sites open beside it, and Saved has "Reload the page". Close, at the top of the sheet, or a second tap on the open tab folds the sheet away so the map has the screen; any tab opens it again.
-- Notifications need the page on the phone's Home Screen (iPhone and iPad). They stop when the device's login runs out: open the page at least once a month.
+- Added to a phone's Home Screen the page runs as an app, without a browser's buttons: each tab opened is a step back for the phone's back gesture (swipe from the left edge on an iPhone), links to other sites open beside it, and Saved has "Reload the page". Close, at the top of the sheet, or a second tap on the open tab folds the sheet away so the map has the screen; any tab opens it again. Drag the summary line up or down to set the sheet's height.
+- Notifications need the page on the phone's Home Screen (iPhone and iPad). They stop when the device's login runs out: open the page at least once a month. A push that comes while the page is open is also shown as a banner in the page.
 - A run in steep country may first be drawn with the trail profile, which takes harder paths; the page says so, and Retry gives the running route once it is worked out.
 - Closed roads and places also use Overpass. When it does not answer, the page says closed roads are not known, and the places list can be incomplete.
 - Routing is by BRouter's profiles only. better-route has no routing engine of its own.
