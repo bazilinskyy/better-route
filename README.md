@@ -79,7 +79,7 @@ The page has six tabs: Profile, Saved, Suggest, Pace, Week and Tomorrow.
   answer for a month in `data/cache/closed/`. A road closed to cars in winter counts as closed for a bike too,
   because nobody clears it. Within three weeks of a winter closure it says "check", as passes open and shut with
   the snow. When Overpass does not answer, the page says that closed roads are not known. The areas around the stays
-  of the next two weeks are fetched ahead, a few at a time every six hours until all are here, so they are known on
+  of the next two weeks are fetched ahead, one every 20 seconds, and again half an hour after Overpass refuses, until all are here, so they are known on
   arrival even on a day Overpass is busy.
 - `pois.js`: water, food and huts along the line of a route, from the public Overpass server. The places are cached
   for 30 days in `data/cache/pois/`. When Overpass is busy the list can be incomplete.

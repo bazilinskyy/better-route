@@ -23,7 +23,7 @@ const BOX = 0.1;            // the area is rounded outwards to this
 const MAX_HALF_KM = 28;     // the area reaches at most this far from the middle
 const STEP_KM = 0.04;
 const COVERED = 0.6;        // a share is told when at least this much of the route is inside the area
-const AHEAD_MS = 5000;      // between the areas fetched ahead: nobody waits for them
+const AHEAD_MS = 20000;     // between the areas fetched ahead: nobody waits for them, and Overpass refuses who asks faster
 const NAME = /^(ride|foot)_(-?[\d.]+)_(-?[\d.]+)_(-?[\d.]+)_(-?[\d.]+)\.json$/;
 
 const cellOf = (lat, lon) => Math.round((lat + 90) / CELL) * 1e6 + Math.round((lon + 180) / CELL);

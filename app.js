@@ -394,18 +394,22 @@ function main() {
   const closed = require('./closed').create({ dataDir, userAgent });
   const suggest = require('./suggest').create({ route, style, wx, fresh, cairn, popular, closed });
   // The signed routes and the closed roads around those stays are fetched ahead too, so that a search on arrival need
-  // not wait for Overpass, which is often busy: looked at every few hours, and each time only what is not here yet
+  // not wait for Overpass, which is often busy: looked at every few hours, and each time only what is not here yet.
+  // When Overpass stopped answering half-way, it goes on half an hour later
   let fetching = false;
   const around = async () => {
     if (fetching) return;
     fetching = true;
+    let rest = false;
     for (const [what, source] of [['signed routes', popular], ['closed roads', closed]]) {
       try {
         const { had, fetched, failed } = await source.ahead(soon());
         if (fetched || failed) console.log(`[ahead] ${what}: ${fetched} fetched, ${had} here already${failed ? ', the rest when Overpass answers' : ''}`);
+        rest ||= Boolean(failed);
       } catch (e) { console.error(`[ahead] ${what}: ${e.message}`); }
     }
     fetching = false;
+    if (rest) setTimeout(around, 30 * 60e3).unref();
   };
   setTimeout(around, 7 * 60e3).unref();
   setInterval(around, 6 * 3600e3).unref();

@@ -111,7 +111,7 @@ test('ahead: the widest area around a place, for cycling and on foot, then nothi
   const ahead = s.makeWith({ sleep: async ms => { pauses.push(ms); } });
   assert.deepStrictEqual(await ahead.ahead([HERE, HERE]), { had: 0, fetched: 2, failed: 0 });
   assert.strictEqual(s.asked(), 2);
-  assert.deepStrictEqual(pauses, [5000]);  // between the two, not before the first
+  assert.deepStrictEqual(pauses, [20000]);  // between the two, not before the first
   assert.deepStrictEqual(s.files().map(f => f.split('_')[0]).sort(), ['foot', 'ride']);
   assert.deepStrictEqual(await ahead.ahead([HERE]), { had: 2, fetched: 0, failed: 0 });
   // a search inside that area, of whatever size, is answered from its file
